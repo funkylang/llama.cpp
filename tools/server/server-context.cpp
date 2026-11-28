@@ -5822,8 +5822,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.prompt_cache_key = json_value(data, "prompt_cache_key", std::string());
 
             // observability: which conversation key arrived with this request
-            SRV_INF("request %d: prompt_cache_key = %s\n",
-                    task.id, task.prompt_cache_key.empty() ? "(no id)" : task.prompt_cache_key.c_str());
+            LOG_INF("New completion request with %d tokens (prompt_cache_key = %s)\n",
+                    (int) task.tokens.size(),
+                    task.prompt_cache_key.empty() ? "(no id)" : task.prompt_cache_key.c_str());
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat
