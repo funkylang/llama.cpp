@@ -228,14 +228,15 @@ private:
         }
     }
 
-    // print the held run with its "(N times)" marker, using the last counted line's timestamp
+    // print the held run with its "(N times)" marker, using the last counted line's timestamp;
+    // a single held duplicate is printed as-is (no marker needed)
     void flush_dedup_run() {
-        char suffix[32];
-        snprintf(suffix, sizeof(suffix), "(%d times)", dedup_count);
-
         std::string text = dedup_msg;
-        text.push_back(' ');
-        text.append(suffix);
+        if (dedup_count > 1) {
+            char suffix[32];
+            snprintf(suffix, sizeof(suffix), " (%d times)", dedup_count);
+            text.append(suffix);
+        }
         text.push_back('\n');
 
         common_log_entry f(256);
