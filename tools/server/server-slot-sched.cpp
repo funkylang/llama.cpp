@@ -302,7 +302,21 @@ void server_prompt_cache::update() {
 // server_slot_sched
 //
 
+// victim eviction group (see get_free_slot_infos): empty < no-id < with-id
+static int eviction_group(const server_slot_info * s) {
+    if (s->prompt->n_tokens() == 0) {
+        return 0;
+    }
+    return s->prompt->cache_key.empty() ? 1 : 2;
+}
+
 static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
+    // victim eviction order (fork rule 2026-11-28): slots are evicted without reason
+    // only when there are no free slots or no free cells - and then in this order:
+    //   0. empty rows (no state at all)
+    //   1. rows WITHOUT a conversation id (keyless: transient work, nobody comes back)
+    //   2. rows WITH an id - the state belongs to its owner and returns; last resort
+    // LRU within each group.
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
         if (!slot.is_processing && slot.id != exclude_id_slot) {
@@ -311,8 +325,10 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
     }
 
     std::stable_sort(free_slots.begin(), free_slots.end(), [](const server_slot_info * a, const server_slot_info * b) {
-        if ((a->prompt->n_tokens() == 0) != (b->prompt->n_tokens() == 0)) {
-            return a->prompt->n_tokens() == 0;
+        const int ga = eviction_group(a);
+        const int gb = eviction_group(b);
+        if (ga != gb) {
+            return ga < gb;
         }
         return a->t_last_used < b->t_last_used;
     });

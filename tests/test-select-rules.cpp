@@ -208,6 +208,67 @@ static void test_no_self_share() {
     chk(plan.share_ckpt == nullptr, "S10 no self-share when victim and source are the same row");
 }
 
+
+// S11: eviction order - a WITHOUT-id row is evicted before an id row, even when
+// the id row is the LRU one (fork rule 2026-11-28: "Evict slots without id first")
+static void test_evict_keyless_first() {
+    server_prompt key_prompt;
+    key_prompt.tokens = server_tokens(llama_tokens(range(1, 160)), false);
+    key_prompt.cache_key = "K-A";
+
+    server_prompt plain_prompt;
+    plain_prompt.tokens = server_tokens(llama_tokens(range(5000, 160)), false); // no id
+
+    server_slot_info keyed;
+    keyed.id            = 0;
+    keyed.is_processing = false;
+    keyed.t_last_used   = 1000; // older than the keyless row
+    keyed.prompt        = &key_prompt;
+
+    server_slot_info plain;
+    plain.id            = 1;
+    plain.is_processing = false;
+    plain.t_last_used   = 2000;
+    plain.prompt        = &plain_prompt;
+
+    std::vector<server_slot_info> slots = { keyed, plain };
+    server_prompt_cache cache{0, 0};
+
+    // a fresh conversation: nothing matches, forced eviction is required
+    auto plan = server_slot_sched().select(slots, make_task(range(90000, 8)), {}, &cache);
+
+    chk(plan.id_slot == 1, "S11 the keyless row is evicted before the keyed one");
+    chk(plan.update_cache == true, "S11 the evicted state is saved to the prompt cache first");
+}
+
+// S12: when eviction must take an id row (no choice), the LRU one goes
+static void test_evict_keyed_lru_last() {
+    server_prompt ka;
+    ka.tokens = server_tokens(llama_tokens(range(1, 160)), false);
+    ka.cache_key = "K-A";
+
+    server_prompt kb;
+    kb.tokens = server_tokens(llama_tokens(range(5000, 160)), false);
+    kb.cache_key = "K-B";
+
+    server_slot_info a, b;
+    a.id            = 0;
+    a.is_processing = false;
+    a.t_last_used   = 1000; // older
+    a.prompt        = &ka;
+    b.id            = 1;
+    b.is_processing = false;
+    b.t_last_used   = 2000;
+    b.prompt        = &kb;
+
+    std::vector<server_slot_info> slots = { a, b };
+    server_prompt_cache cache{0, 0};
+
+    auto plan = server_slot_sched().select(slots, make_task(range(90000, 8)), {}, &cache);
+
+    chk(plan.id_slot == 0, "S12 LRU among keyed rows decides the last-resort victim");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << "test-select-rules: starting\n";
@@ -222,6 +283,8 @@ int main() {
     test_entry_win_no_share();
     test_all_match_no_share();
     test_no_self_share();
+    test_evict_keyless_first();
+    test_evict_keyed_lru_last();
 
     if (chk.failed == 0) {
         std::cout << "test-select-rules: all OK\n";
