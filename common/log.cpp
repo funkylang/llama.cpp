@@ -210,19 +210,80 @@ private:
     size_t head;
     size_t tail;
 
-    bool print_entry(const common_log_entry & e) const {
-        if (e.is_end) return true;
+    // consecutive-identical-line dedup (worker-thread state only; print_entry is single-threaded)
+    bool              dedup_active   { false };
+    enum ggml_log_level dedup_level  { GGML_LOG_LEVEL_INFO };
+    std::string       dedup_msg;
+    int64_t           dedup_ts       { 0 };
+    int               dedup_count    { 0 };
 
+    // emit without touching dedup state (used for the "(N times)" marker lines)
+    void emit_entry(const common_log_entry & e) const {
         if (stdo) {
             e.print();
         }
         if (file) {
             e.print(file);
         }
+    }
+
+    // print the held run with its "(N times)" marker, using the last counted line's timestamp
+    void flush_dedup_run() {
+        char suffix[32];
+        snprintf(suffix, sizeof(suffix), "(%d times)", dedup_count);
+
+        std::string text = dedup_msg;
+        text.push_back(' ');
+        text.append(suffix);
+        text.push_back('\n');
+
+        common_log_entry f(256);
+        f.msg.assign(text.begin(), text.end());
+        f.level     = dedup_level;
+        f.prefix    = prefix;
+        f.timestamp = dedup_ts;
+        emit_entry(f);
+        // keep the run active so an ongoing stream counts continuously: 1, 10, 10, 6, ...
+        dedup_count = 0;
+    }
+
+    bool print_entry(const common_log_entry & e) {
+        if (e.is_end) return true;
+
+        // jsonl and OUTPUT lines are never deduplicated
+        if (!e.jsonl && e.level != GGML_LOG_LEVEL_NONE) {
+            std::string msg(e.msg.data());
+            while (!msg.empty() && msg.back() == '\n') {
+                msg.pop_back();
+            }
+
+            if (dedup_active && msg == dedup_msg && e.level == dedup_level) {
+                // hold back identical consecutive lines; flush at 10 with "(N times)"
+                dedup_count++;
+                dedup_ts = e.timestamp;
+                if (dedup_count >= 10) {
+                    flush_dedup_run();
+                }
+                return false;
+            }
+
+            if (dedup_active) {
+                // a new line arrived, print the held run first
+                flush_dedup_run();
+            }
+
+            dedup_active = true;
+            dedup_level  = e.level;
+            dedup_msg    = std::move(msg);
+            dedup_ts     = e.timestamp;
+            dedup_count  = 1;
+        }
+
+        emit_entry(e);
         return false;
     }
 
-    bool flush_queue(size_t start_head, size_t end_tail, size_t & out_head) const {
+    bool flush_queue(size_t start_head, size_t end_tail, size_t & out_head) {
         bool stop = false;
         size_t h = start_head;
         while (h != end_tail && !stop) {

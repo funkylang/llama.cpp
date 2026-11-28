@@ -4,4 +4,4 @@
 // updated on every fork commit with the ACTUAL current time at update (strict ordering);
 // printed as the first startup message of llama-server so the running build can be identified
 
-static const char * FORK_VERSION = "2026-11-28 15:42:00 server: eviction order - no-id slots before id slots"; 
+static const char * FORK_VERSION = "2026-11-28 19:17:55 common: dedup consecutive identical log lines with (N times)"; 
