@@ -211,6 +211,7 @@ private:
     size_t tail;
 
     // consecutive-identical-line dedup (worker-thread state only; print_entry is single-threaded)
+    // dedup_count = duplicates held since the last raw print; the baseline line itself is not counted
     bool              dedup_active   { false };
     enum ggml_log_level dedup_level  { GGML_LOG_LEVEL_INFO };
     std::string       dedup_msg;
@@ -268,15 +269,17 @@ private:
             }
 
             if (dedup_active) {
-                // a new line arrived, print the held run first
-                flush_dedup_run();
+                // a new line arrived, print the held duplicates first (if any)
+                if (dedup_count > 0) {
+                    flush_dedup_run();
+                }
             }
 
             dedup_active = true;
             dedup_level  = e.level;
             dedup_msg    = std::move(msg);
             dedup_ts     = e.timestamp;
-            dedup_count  = 1;
+            dedup_count  = 0;
         }
 
         emit_entry(e);
