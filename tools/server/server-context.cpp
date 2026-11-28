@@ -3876,11 +3876,13 @@ private:
             std::vector<bool> in_batch(slots.size(), false);
             int n_slots_in_batch = 0;
             int single_slot_id   = -1;
+            std::vector<int> slot_ids;
             for (const auto & t : batch.tokens) {
                 if (!in_batch[t.id_slot]) {
                     in_batch[t.id_slot] = true;
                     ++n_slots_in_batch;
                     single_slot_id     = t.id_slot;
+                    slot_ids.push_back(t.id_slot);
                 }
             }
 
@@ -3903,9 +3905,18 @@ private:
                 snprintf(queue_info, sizeof(queue_info), " (%lld tokens queued in %d slot%s)",
                          (long long) n_queued, n_slots_queued, n_slots_queued == 1 ? "" : "s");
             }
-            char slot_desc[32];
+            char slot_desc[128];
             if (n_slots_in_batch == 1) {
                 snprintf(slot_desc, sizeof(slot_desc), "slot #%d", single_slot_id);
+            } else if (n_slots_in_batch <= 10) {
+                std::sort(slot_ids.begin(), slot_ids.end());
+                std::string ids;
+                for (int id : slot_ids) {
+                    char one[16];
+                    snprintf(one, sizeof(one), "%s#%d", ids.empty() ? "" : " ", id);
+                    ids += one;
+                }
+                snprintf(slot_desc, sizeof(slot_desc), "%d slots (%s)", n_slots_in_batch, ids.c_str());
             } else {
                 snprintf(slot_desc, sizeof(slot_desc), "%d slots", n_slots_in_batch);
             }
