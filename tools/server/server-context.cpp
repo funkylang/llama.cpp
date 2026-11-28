@@ -350,8 +350,13 @@ struct server_slot {
 
     server_prompt prompt;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, size_t min_tokens) const {
         if (prompt.tokens.size() == 0) {
+            return false;
+        }
+
+        if (prompt.tokens.size() < min_tokens) {
+            SLT_TRC(*this, "prompt save skipped: %zu tokens < min %zu\n", prompt.tokens.size(), min_tokens);
             return false;
         }
 
@@ -1650,8 +1655,7 @@ private:
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
         if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.cache_ram_explicit) {
             SRV_INF("%s", "decision model: prompt cache disabled by default, use `--cache-ram N` to enable it\n");
-            params_base.cache_ram_mib    = 0;
-            params_base.cache_idle_slots = false;
+            params_base.cache_ram_mib = 0;
         }
 
         if (params_base.cache_ram_mib != 0) {
@@ -1715,22 +1719,6 @@ private:
         });
 
         metrics.init();
-
-        if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
-                params_base.cache_idle_slots = false;
-            } else {
-                if (params_base.kv_unified) {
-                    SRV_TRC("%s", "idle slots will be saved to prompt cache and cleared upon starting a new task\n");
-                } else {
-                    // without a unified KV cache, clearing a slot frees no reusable room, so we only
-                    // publish a RAM-cache copy of idle slots (their KV stays in VRAM) [TAG_IDLE_SLOT_CLEAR]
-                    SRV_TRC("%s", "idle slots will be saved to prompt cache upon starting a new task\n");
-                }
-                SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__\n");
-            }
-        }
 
         {
             const std::string & cfg = params_base.ui_config_json;
@@ -1875,8 +1863,8 @@ private:
             has_entry = !extracted.prompt.tokens.empty();
         }
 
-        // unconditional save of the displaced state, so nothing recoverable is lost
-        slot.prompt_save(*prompt_cache);
+        // save of the displaced state (above min size), so nothing recoverable is lost
+        slot.prompt_save(*prompt_cache, params_base.cache_save_min_tokens);
 
         if (has_entry) {
             if (!prompt_cache->restore_entry(slot.prompt, extracted, slot.ctx_tgt, slot.ctx_dft, slot.id, is_move, matched_len)) {
@@ -1904,36 +1892,53 @@ private:
             return res;
         }
 
-        for (auto & slot : slots) {
-            if (slot.is_processing()) {
+        // victim choice: the same eviction order as get_free_slot_infos -
+        // keyless rows before keyed rows, LRU within each group
+        int victim_id = -1;
+        for (const auto & slot : slots) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
+            const int group = slot.prompt.cache_key.empty() ? 1 : 2;
+            if (victim_id != -1) {
+                const int victim_group = slots[victim_id].prompt.cache_key.empty() ? 1 : 2;
+                if (group > victim_group ||
+                    (group == victim_group && slot.t_last_used >= slots[victim_id].t_last_used)) {
+                    continue;
+                }
+            }
+            victim_id = slot.id;
+        }
 
-            if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
+        if (victim_id != -1) {
+            server_slot & slot = slots[victim_id];
+            SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
-                // diagnostic: is the purged state recoverable from the prompt cache?
-                bool recoverable = false;
-                if (pc_instr_enabled() && prompt_cache) {
-                    for (const auto & st : prompt_cache->states) {
-                        if (!st.data.main.empty() &&
-                            st.prompt.tokens.get_common_prefix(slot.prompt.tokens) == slot.prompt.tokens.size()) {
-                            recoverable = true;
-                            break;
-                        }
+            // save the state to the prompt cache first, so the conversation comes back warm
+            if (prompt_cache && slot.prompt_save(*prompt_cache, params_base.cache_save_min_tokens)) {
+                prompt_cache->update();
+            }
+
+            // diagnostic: is the purged state recoverable from the prompt cache?
+            bool recoverable = false;
+            if (pc_instr_enabled() && prompt_cache) {
+                for (const auto & st : prompt_cache->states) {
+                    if (!st.data.main.empty() &&
+                        st.prompt.tokens.get_common_prefix(slot.prompt.tokens) == slot.prompt.tokens.size()) {
+                        recoverable = true;
+                        break;
                     }
-
-                    SLT_INF(slot, "PCACHE_EVICT source=kv-pressure prompt=%zu recoverable=%s\n",
-                            (size_t) slot.prompt.tokens.size(), recoverable ? "yes" : "NO");
                 }
 
-                slot.prompt_clear();
-
-                res = true;
-
-                // clear slots one by one
-                break;
+                SLT_INF(slot, "PCACHE_EVICT source=kv-pressure prompt=%zu recoverable=%s\n",
+                        (size_t) slot.prompt.tokens.size(), recoverable ? "yes" : "NO");
             }
+
+            slot.prompt_clear();
+
+            res = true;
+
+            // clear slots one by one
         }
 
         return res;
@@ -2708,7 +2713,7 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
-            if (prompt_cache && slot->prompt_save(*prompt_cache)) {
+            if (prompt_cache && slot->prompt_save(*prompt_cache, params_base.cache_save_min_tokens)) {
                 prompt_cache->update();
             }
 
@@ -3286,24 +3291,6 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
-                    }
-
-                    if (params_base.cache_idle_slots) {
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-
-                                if (slot.prompt_save(*prompt_cache)) {
-                                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                                    prompt_cache->update();
-                                }
-
-                                if (params_base.kv_unified) {
-                                    // [TAG_IDLE_SLOT_CLEAR]
-                                    slot.prompt_clear();
-                                }
-                            }
-                        }
                     }
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
