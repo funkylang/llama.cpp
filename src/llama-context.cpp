@@ -1934,6 +1934,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // [UBATCH-STAGE] fork instrumentation (2026-11-08): per-stage timing of the
     // ubatch pipeline (apply / graph build / graph alloc / set inputs / launch).
     const bool stage_traced = ubatch_stage_enabled();
+    // [UBATCH-STAGE] NOTE: ubatch_stage_now() returns MILLISECONDS - all st_*_us
+    // variables hold ms despite their names; printed directly, never re-scaled.
     double st_apply_us = 0.0, st_inputs_us = 0.0, st_launch_us = 0.0;
     double st_buildg_us = 0.0, st_allocg_us = 0.0, st_sync_us = 0.0;  // [UBATCH-STAGE] build/alloc split + forced sync
     double st_c1_ms = 0.0, st_c2_ms = 0.0, st_c3_ms = 0.0;  // [UBATCH-STAGE] cumulative offsets from entry
@@ -2162,10 +2164,13 @@ if (stage_traced) st_c2_ms = ubatch_stage_now() - st_entry_wall;  // cumulative 
         double total_ms = t0 - (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? ubatch_stage_entry_mtp : ubatch_stage_entry_main);
         double mono_total_ms = ubatch_stage_mono_now() - st_entry_mono;  // [UBATCH-STAGE] NTP-step immune
 
-        // Sum of all measured stages in ms. st_sync_us (forced GPU completion) is included so
-        // that, when LLAMA_UBATCH_SYNC is on, the real compute time lands in a measured stage
-        // instead of showing up as UNMEASURED backpressure.
-        double stages_sum_ms = (st_apply_us + st_buildreuse_us + st_inputs_us + st_launch_us + st_sync_us) / 1000.0;
+        // Sum of all measured stages in ms. ubatch_stage_now() returns ms, so the st_*_us
+        // variables are already ms - print them directly (the earlier /1000 was a unit bug:
+        // it shrank launch/sync by 1000x and inflated UNMEASURED with time that had been
+        // measured all along - the "3.6s mystery" of 2026-11-08).
+        // st_sync_us (forced GPU completion) is included so that, when LLAMA_UBATCH_SYNC
+        // is on, the real compute time lands in a measured stage.
+        double stages_sum_ms = (st_apply_us + st_buildreuse_us + st_inputs_us + st_launch_us + st_sync_us);
         double unmeasured_ms = total_ms - stages_sum_ms;
         double fprintf_time_ms = t1 - t0;
 
@@ -2175,13 +2180,13 @@ if (stage_traced) st_c2_ms = ubatch_stage_now() - st_entry_wall;  // cumulative 
                 (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? "mtp" : "main"),
                 (unsigned long long) ubatch_stage_seq(),
                 (uint32_t) ubatch.n_tokens,
-                st_apply_us / 1000.0,
-                st_buildreuse_us / 1000.0,
-                st_buildg_us / 1000.0,
-                st_allocg_us / 1000.0,
-                st_inputs_us / 1000.0,
-                st_launch_us / 1000.0,
-                st_sync_us / 1000.0,
+                st_apply_us,
+                st_buildreuse_us,
+                st_buildg_us,
+                st_allocg_us,
+                st_inputs_us,
+                st_launch_us,
+                st_sync_us,
                 total_ms,
                 unmeasured_ms,
                 fprintf_time_ms,
