@@ -1948,13 +1948,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 n_kv_out = kv_ctx->get_n_kv();
             }
 
-            fprintf(stderr, "%s.%03ld [UBATCH-TRACE] %s seq=%llu tokens=%u n_out=%d n_kv=%u %s\n",
+            fprintf(stderr, "%s %s.%03ld %s seq=%llu tokens=%u n_out=%d n_kv=%u\n",
+                    will_reuse ? "REUSE" : "BUILD",
                     ts, now.tv_nsec / 1000000L,
                     (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? "mtp" : "main"),
                     (unsigned long long) seq,
                     (uint32_t) ubatch.n_tokens,
-                    n_out_cur, (unsigned) n_kv_out,
-                    will_reuse ? "REUSE" : "BUILD");
+                    n_out_cur, (unsigned) n_kv_out);
         }
     }
 
