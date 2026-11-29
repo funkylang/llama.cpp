@@ -125,12 +125,14 @@ struct common_log_entry {
         if (level != GGML_LOG_LEVEL_NONE && level != GGML_LOG_LEVEL_CONT && prefix) {
             if (timestamp) {
                 // Local time timestamp for log correlation: 2026-09-10 01:09:09.430
-                auto now = std::chrono::system_clock::to_time_t(
-                    std::chrono::system_clock::now()
-                );
+                // [FORK-FIX] derive BOTH seconds and milliseconds from the single captured
+                // creation-time instant (add() stores absolute epoch us). The previous code
+                // read a FRESH clock here for seconds while ms came from the stored value -
+                // across worker-thread queue delays near a second boundary that displayed a
+                // seconds stamp one second ahead of its own milliseconds.
+                const time_t secs = (time_t)(timestamp / 1000000);
                 struct tm tm_buf;
-                localtime_r(&now, &tm_buf);
-                // Milliseconds within the current second
+                localtime_r(&secs, &tm_buf);
                 int ms = (int)((timestamp / 1000) % 1000);
                 fprintf(fcur, "%s%04d-%02d-%02d %02d:%02d:%02d.%03d%s ",
                         g_col[COMMON_LOG_COL_BLUE],
@@ -360,7 +362,11 @@ public:
         entry.is_json   = false;
         entry.timestamp = 0;
         if (timestamps) {
-            entry.timestamp = t_us() - t_start;
+            // [FORK-FIX] capture the ABSOLUTE creation-time clock (us since epoch), not a
+            // value relative to t_start. print() derives BOTH seconds and milliseconds from
+            // this single captured instant - re-reading the wall clock at print time is what
+            // previously desynced seconds from ms across worker-thread queue delays.
+            entry.timestamp = t_us();
         }
 
         tail = (tail + 1) % queue.size();
