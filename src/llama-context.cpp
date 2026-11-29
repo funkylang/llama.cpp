@@ -8,6 +8,7 @@
 #include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h" // [UBATCH-TRACE] fork: read n_kv through hybrid memory contexts
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1991,9 +1992,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             localtime_r(&now.tv_sec, &tm_buf);
             strftime(ts, sizeof ts, "%H:%M:%S", &tm_buf);
 
+            // n_kv: read through the memory context. Plain KV cache contexts expose it
+            // directly; hybrid contexts (e.g. Qwen3.8 main) hold an attention KV part we must
+            // reach via get_attn() - a bare dynamic_cast on the hybrid ctx reads 0 (misleading).
             uint32_t n_kv_out = 0;
             if (auto * kv_ctx = dynamic_cast<llama_kv_cache_context *>(mctx)) {
                 n_kv_out = kv_ctx->get_n_kv();
+            } else if (auto * hyb_ctx = dynamic_cast<llama_memory_hybrid_context *>(mctx)) {
+                if (const auto * attn = hyb_ctx->get_attn()) {
+                    n_kv_out = attn->get_n_kv();
+                }
             }
 
             char reason_buf[128] = "";
