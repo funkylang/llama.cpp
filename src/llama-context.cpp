@@ -1872,6 +1872,42 @@ static double ubatch_stage_mono_now() {
     return (double) now.tv_sec * 1000.0 + (double) now.tv_nsec / 1e6;
 }
 
+// [UBATCH-TRACE] fork instrumentation (2026-11-29): report the dynamic class name of a
+// graph input so BUILD reasons can say WHICH input rejected reuse. Order matters:
+// most-derived first (attn_kv_msa extends attn_kv). File-local; silent unless used.
+static const char * ubatch_trace_input_name(const llm_graph_input_i * p) {
+    if (!p) return "null";
+    if (dynamic_cast<const llm_graph_input_attn_kv_msa    *>(p)) return "attn_kv_msa";
+    if (dynamic_cast<const llm_graph_input_attn_kv        *>(p)) return "attn_kv";
+    if (dynamic_cast<const llm_graph_input_attn_k_dsa_iswa*>(p)) return "attn_k_dsa_iswa";
+    if (dynamic_cast<const llm_graph_input_attn_k_dsa     *>(p)) return "attn_k_dsa";
+    if (dynamic_cast<const llm_graph_input_attn_k_iswa    *>(p)) return "attn_k_iswa";
+    if (dynamic_cast<const llm_graph_input_attn_kv_iswa   *>(p)) return "attn_kv_iswa";
+    if (dynamic_cast<const llm_graph_input_attn_k         *>(p)) return "attn_k";
+    if (dynamic_cast<const llm_graph_input_attn_no_cache  *>(p)) return "attn_no_cache";
+    if (dynamic_cast<const llm_graph_input_attn_cross     *>(p)) return "attn_cross";
+    if (dynamic_cast<const llm_graph_input_mem_hybrid_iswa_rel *>(p)) return "mem_hybrid_iswa_rel";
+    if (dynamic_cast<const llm_graph_input_mem_hybrid_iswa     *>(p)) return "mem_hybrid_iswa";
+    if (dynamic_cast<const llm_graph_input_mem_hybrid_k        *>(p)) return "mem_hybrid_k";
+    if (dynamic_cast<const llm_graph_input_mem_hybrid          *>(p)) return "mem_hybrid";
+    if (dynamic_cast<const llm_graph_input_pos_bucket_kv       *>(p)) return "pos_bucket_kv";
+    if (dynamic_cast<const llm_graph_input_pos_bucket          *>(p)) return "pos_bucket";
+    if (dynamic_cast<const llm_graph_input_embd_h              *>(p)) return "embd_h";
+    if (dynamic_cast<const llm_graph_input_batch_idxs          *>(p)) return "batch_idxs";
+    if (dynamic_cast<const llm_graph_input_attn_temp           *>(p)) return "attn_temp";
+    if (dynamic_cast<const llm_graph_input_out_ids             *>(p)) return "out_ids";
+    if (dynamic_cast<const llm_graph_input_moe_ids             *>(p)) return "moe_ids";
+    if (dynamic_cast<const llm_graph_input_mean                *>(p)) return "mean";
+    if (dynamic_cast<const llm_graph_input_cls                 *>(p)) return "cls";
+    if (dynamic_cast<const llm_graph_input_rs                  *>(p)) return "rs";
+    if (dynamic_cast<const llm_graph_input_cross_embd          *>(p)) return "cross_embd";
+    if (dynamic_cast<const llm_graph_input_dsv4                *>(p)) return "dsv4";
+    if (dynamic_cast<const llm_graph_input_sampling            *>(p)) return "sampling";
+    if (dynamic_cast<const llm_graph_input_pos                 *>(p)) return "pos";
+    if (dynamic_cast<const llm_graph_input_embd                *>(p)) return "embd";
+    return "unknown";
+}
+
 // [UBATCH-STAGE] global entry timestamp per context type for total duration
 static double ubatch_stage_entry_main = 0.0;
 static double ubatch_stage_entry_mtp = 0.0;
@@ -1927,6 +1963,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     //  - n_kv     : effective padded KV length the mask/graph is sized for
     //  - BUILD/REUSE: fresh graph construction (expensive) vs cached graph
     //  - reason   : on BUILD, which reuse condition failed (see resolve below)
+    //               e.g. prev-inactive, ubatch-shape, n_outputs X!=Y, samplers,
+    //               gparams-flags, or input(<class>) naming the graph input whose
+    //               can_reuse() refused (typically attn_kv/attn_k on KV-length change)
     {
         static uint64_t seq = 0;
         ++seq;
@@ -1957,10 +1996,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 n_kv_out = kv_ctx->get_n_kv();
             }
 
-            const int gidx = (gtype == LLM_GRAPH_TYPE_DECODER_MTP) ? 1 : 0;
-            static uint32_t last_build_n_kv[2] = { 0, 0 };
-            static bool last_build_n_kv_set[2] = { false, false };
-
             char reason_buf[128] = "";
             if (!will_reuse) {
                 // resolve which reuse condition failed, in decision order
@@ -1982,13 +2017,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     } else {
                         snprintf(reason_buf, sizeof reason_buf, "reason=gparams-flags");
                     }
-                } else if (last_build_n_kv_set[gidx] && last_build_n_kv[gidx] != n_kv_out) {
-                    // same params: an input check failed; in our workload that is the
-                    // attention mask sized for a different KV length than now
-                    snprintf(reason_buf, sizeof reason_buf, "reason=n_kv %u!=%u (at build)", last_build_n_kv[gidx], n_kv_out);
                 } else {
-                    // remaining cause: per-input can_reuse() rejected - see LLAMA_GRAPH_INPUT_DEBUG=1 + -v2
-                    snprintf(reason_buf, sizeof reason_buf, "reason=input-check");
+                    // graph params are reusable, so an INPUT rejected. Re-run each input's
+                    // can_reuse() (pure for the attention family; mctx re-bind is idempotent)
+                    // and name the first one that refuses - that is the real BUILD cause.
+                    const char * rej = nullptr;
+                    for (const auto & inp : res->inputs) {
+                        if (!inp->can_reuse(gparams)) { rej = ubatch_trace_input_name(inp.get()); break; }
+                    }
+                    snprintf(reason_buf, sizeof reason_buf, "reason=input(%s)", rej ? rej : "?");
                 }
             }
 
@@ -2000,11 +2037,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     (uint32_t) ubatch.n_tokens,
                     n_out_cur, (unsigned) n_kv_out,
                     reason_buf);
-
-            if (!will_reuse) {
-                last_build_n_kv[gidx]     = n_kv_out;
-                last_build_n_kv_set[gidx] = true;
-            }
         }
     }
 
