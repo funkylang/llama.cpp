@@ -1849,6 +1849,14 @@ static bool ubatch_trace_enabled() {
     return enabled;
 }
 
+// [UBATCH-STAGE] separate gate (2026-11-29): the verbose per-stage timing lines and
+// DECODE-TOTAL are opt-in noise, kept off LLAMA_UBATCH_TRACE so that var only prints
+// the one-line BUILD/REUSE (+reason) decisions. Set LLAMA_UBATCH_STAGE for timings.
+static bool ubatch_stage_enabled() {
+    static const bool enabled = ::getenv("LLAMA_UBATCH_STAGE") != nullptr;
+    return enabled;
+}
+
 // [UBATCH-STAGE] fork instrumentation (2026-11-08): print wall-clock ms via stderr
 static double ubatch_stage_now() {
     struct timespec now;
@@ -1877,7 +1885,7 @@ static uint64_t ubatch_stage_seq() {
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     // [UBATCH-STAGE] fork instrumentation (2026-11-08): per-stage timing of the
     // ubatch pipeline (apply / graph build / graph alloc / set inputs / launch).
-    const bool stage_traced = ubatch_trace_enabled();
+    const bool stage_traced = ubatch_stage_enabled();
     double st_apply_us = 0.0, st_inputs_us = 0.0, st_launch_us = 0.0;
     double st_c1_ms = 0.0, st_c2_ms = 0.0, st_c3_ms = 0.0;  // [UBATCH-STAGE] cumulative offsets from entry
 
@@ -1910,14 +1918,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    // [UBATCH-TRACE] fork instrumentation (2026-11-08): per-ubatch trace of the
-    // graph build/reuse decision; enabled with LLAMA_UBATCH_TRACE. Fields:
+    // [UBATCH-TRACE] fork instrumentation (2026-11-08, extended 2026-11-29): per-ubatch
+    // trace of the graph build/reuse decision; enabled with LLAMA_UBATCH_TRACE. Fields:
     //  - main/mtp : primary or MTP context
     //  - seq      : global ubatch sequence number (monotonic, all contexts)
     //  - tokens   : ubatch token count
     //  - n_out    : outputs requested in this ubatch (affects graph topology!)
     //  - n_kv     : effective padded KV length the mask/graph is sized for
     //  - BUILD/REUSE: fresh graph construction (expensive) vs cached graph
+    //  - reason   : on BUILD, which reuse condition failed (see resolve below)
     {
         static uint64_t seq = 0;
         ++seq;
@@ -1948,13 +1957,54 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 n_kv_out = kv_ctx->get_n_kv();
             }
 
-            fprintf(stderr, "%s %s.%03ld %s seq=%llu tokens=%u n_out=%d n_kv=%u\n",
-                    will_reuse ? "REUSE" : "BUILD",
+            const int gidx = (gtype == LLM_GRAPH_TYPE_DECODER_MTP) ? 1 : 0;
+            static uint32_t last_build_n_kv[2] = { 0, 0 };
+            static bool last_build_n_kv_set[2] = { false, false };
+
+            char reason_buf[128] = "";
+            if (!will_reuse) {
+                // resolve which reuse condition failed, in decision order
+                if (gf_res_prev_active != res) {
+                    snprintf(reason_buf, sizeof reason_buf, "reason=prev-inactive");
+                } else if (!res->get_params().allow_reuse(gparams)) {
+                    const auto & p = res->get_params();
+                    if (!(p.ubatch.n_tokens     == gparams.ubatch.n_tokens &&
+                          p.ubatch.n_seqs       == gparams.ubatch.n_seqs &&
+                          p.ubatch.n_seq_tokens == gparams.ubatch.n_seq_tokens &&
+                          p.ubatch.equal_seqs() == gparams.ubatch.equal_seqs() &&
+                          p.ubatch.n_seqs_unq   == gparams.ubatch.n_seqs_unq &&
+                          p.ubatch.is_mixed()   == gparams.ubatch.is_mixed())) {
+                        snprintf(reason_buf, sizeof reason_buf, "reason=ubatch-shape");
+                    } else if (p.n_outputs != gparams.n_outputs) {
+                        snprintf(reason_buf, sizeof reason_buf, "reason=n_outputs %d!=%d", p.n_outputs, gparams.n_outputs);
+                    } else if (!llm_graph_params::samplers_equal(p.samplers, gparams.samplers)) {
+                        snprintf(reason_buf, sizeof reason_buf, "reason=samplers");
+                    } else {
+                        snprintf(reason_buf, sizeof reason_buf, "reason=gparams-flags");
+                    }
+                } else if (last_build_n_kv_set[gidx] && last_build_n_kv[gidx] != n_kv_out) {
+                    // same params: an input check failed; in our workload that is the
+                    // attention mask sized for a different KV length than now
+                    snprintf(reason_buf, sizeof reason_buf, "reason=n_kv %u!=%u (at build)", last_build_n_kv[gidx], n_kv_out);
+                } else {
+                    // remaining cause: per-input can_reuse() rejected - see LLAMA_GRAPH_INPUT_DEBUG=1 + -v2
+                    snprintf(reason_buf, sizeof reason_buf, "reason=input-check");
+                }
+            }
+
+            fprintf(stderr, "%s.%03ld %s %s seq=%llu tokens=%u n_out=%d n_kv=%u %s\n",
                     ts, now.tv_nsec / 1000000L,
+                    will_reuse ? "REUSE" : "BUILD",
                     (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? "mtp" : "main"),
                     (unsigned long long) seq,
                     (uint32_t) ubatch.n_tokens,
-                    n_out_cur, (unsigned) n_kv_out);
+                    n_out_cur, (unsigned) n_kv_out,
+                    reason_buf);
+
+            if (!will_reuse) {
+                last_build_n_kv[gidx]     = n_kv_out;
+                last_build_n_kv_set[gidx] = true;
+            }
         }
     }
 
@@ -2323,7 +2373,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // span including balloc->init; DECODE-TOTAL minus sum of STAGE TOTALs = time
     // outside process_ubatch (batch prep, init_batch, sched_reserve, extraction)
     double dec_entry_wall = 0.0;
-    if (ubatch_trace_enabled()) dec_entry_wall = ubatch_stage_now();
+    if (ubatch_stage_enabled()) dec_entry_wall = ubatch_stage_now();
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);

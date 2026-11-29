@@ -992,6 +992,10 @@ public:
     ggml_cgraph  * get_gf()  const { return gf; }
     ggml_context * get_ctx() const { return ctx_compute.get(); }
 
+    // [UBATCH-TRACE] fork accessor (2026-11-29): expose the stored build params so
+    // process_ubatch can report why graph reuse was rejected. Additive only.
+    const llm_graph_params & get_params() const { return params; }
+
     int64_t get_max_nodes() const;
 
     void set_max_nodes(int64_t max_nodes);
