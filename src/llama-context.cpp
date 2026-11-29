@@ -1858,6 +1858,17 @@ static bool ubatch_stage_enabled() {
     return enabled;
 }
 
+// [UBATCH-SYNC] separate gate (2026-11-29): force a backend synchronize after each
+// process_ubatch's graph_compute so the measured time reflects REAL GPU compute
+// completion, not async-submit backpressure. llama_decode is asynchronous - without this
+// sync, per-ubatch wall-time brackets capture queueing artifacts (confirmed misleading vs
+// benchmark-validated forced-sync timings). Off by default: leaving it off keeps production
+// fully pipelined. Only the measurement changes when enabled.
+static bool ubatch_sync_enabled() {
+    static const bool enabled = ::getenv("LLAMA_UBATCH_SYNC") != nullptr;
+    return enabled;
+}
+
 // [UBATCH-STAGE] fork instrumentation (2026-11-08): print wall-clock ms via stderr
 static double ubatch_stage_now() {
     struct timespec now;
@@ -1924,6 +1935,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // ubatch pipeline (apply / graph build / graph alloc / set inputs / launch).
     const bool stage_traced = ubatch_stage_enabled();
     double st_apply_us = 0.0, st_inputs_us = 0.0, st_launch_us = 0.0;
+    double st_buildg_us = 0.0, st_allocg_us = 0.0, st_sync_us = 0.0;  // [UBATCH-STAGE] build/alloc split + forced sync
     double st_c1_ms = 0.0, st_c2_ms = 0.0, st_c3_ms = 0.0;  // [UBATCH-STAGE] cumulative offsets from entry
 
     // [UBATCH-STAGE] function-local entry (wall + monotonic); cumulative offsets
@@ -2006,8 +2018,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
             char reason_buf[128] = "";
             if (!will_reuse) {
-                // resolve which reuse condition failed, in decision order
-                if (gf_res_prev_active != res) {
+                // resolve which reuse condition failed, in decision order;
+                // n_outputs first because it selects the graph slot itself
+                if (res->get_params().n_outputs != gparams.n_outputs) {
+                    snprintf(reason_buf, sizeof reason_buf, "reason=n_outputs %d!=%d", res->get_params().n_outputs, gparams.n_outputs);
+                } else if (gf_res_prev_active != res) {
                     snprintf(reason_buf, sizeof reason_buf, "reason=prev-inactive");
                 } else if (!res->get_params().allow_reuse(gparams)) {
                     const auto & p = res->get_params();
@@ -2069,8 +2084,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        // [UBATCH-STAGE] fork: split the BUILD cost into graph-construction (CPU) vs
+        // workspace allocation. The one-time "prep" a batch shows is expected to live in
+        // these - build_graph is pure CPU DAG construction, alloc_graph sizes/reserves the
+        // compute buffers (this is what n_batch/n_ubatch govern).
+        double tb = ubatch_stage_now();
         gf = model.build_graph(gparams);
+        st_buildg_us = ubatch_stage_now() - tb;
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -2078,11 +2098,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        double ta = ubatch_stage_now();
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        st_allocg_us = ubatch_stage_now() - ta;
 
         gf_res_prev_active = res;
     }
@@ -2109,6 +2131,19 @@ if (stage_traced) st_c2_ms = ubatch_stage_now() - st_entry_wall;  // cumulative 
             ret = status;
             return nullptr;
         }
+
+        // [UBATCH-SYNC] fork instrumentation (2026-11-29): graph_compute is an async
+        // submit - llama_decode returns before the GPU work completes. When LLAMA_UBATCH_SYNC
+        // is set (together with LLAMA_UBATCH_STAGE, which emits the lines), force a full backend
+        // synchronize here so the per-ubatch timings measure REAL compute completion (matching
+        // benchmark-validated forced-sync numbers), not submit-queue backpressure. Off by default
+        // and skipped when we're not tracing: production stays fully pipelined, and setting
+        // LLAMA_UBATCH_SYNC alone never adds hidden overhead.
+        if (stage_traced && ubatch_sync_enabled()) {
+            double ts = ubatch_stage_now();
+            ggml_backend_sched_synchronize(sched.get());
+            st_sync_us = ubatch_stage_now() - ts;
+        }
     }
 
     // [UBATCH-STAGE] fork instrumentation: emit per-stage timings
@@ -2127,21 +2162,26 @@ if (stage_traced) st_c2_ms = ubatch_stage_now() - st_entry_wall;  // cumulative 
         double total_ms = t0 - (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? ubatch_stage_entry_mtp : ubatch_stage_entry_main);
         double mono_total_ms = ubatch_stage_mono_now() - st_entry_mono;  // [UBATCH-STAGE] NTP-step immune
 
-        // Sum of all measured stages in ms
-        double stages_sum_ms = (st_apply_us + st_buildreuse_us + st_inputs_us + st_launch_us) / 1000.0;
+        // Sum of all measured stages in ms. st_sync_us (forced GPU completion) is included so
+        // that, when LLAMA_UBATCH_SYNC is on, the real compute time lands in a measured stage
+        // instead of showing up as UNMEASURED backpressure.
+        double stages_sum_ms = (st_apply_us + st_buildreuse_us + st_inputs_us + st_launch_us + st_sync_us) / 1000.0;
         double unmeasured_ms = total_ms - stages_sum_ms;
         double fprintf_time_ms = t1 - t0;
 
         fprintf(stderr,
-                "%s.%03ld [UBATCH-STAGE] %s seq=%llu tokens=%u apply=%.1fms buildreuse=%.1fms inputs=%.1fms launch=%.1fms TOTAL=%.1fms UNMEASURED=%.1fms FPRINTF=%.3fms c1=%.2f c2=%.2f c3=%.2f MONO=%.1f\n",
+                "%s.%03ld [UBATCH-STAGE] %s seq=%llu tokens=%u apply=%.1fms buildreuse=%.1fms(buildg=%.1f allocg=%.1f) inputs=%.1fms launch=%.1fms sync=%.1fms TOTAL=%.1fms UNMEASURED=%.1fms FPRINTF=%.3fms c1=%.2f c2=%.2f c3=%.2f MONO=%.1f\n",
                 ts, now.tv_nsec / 1000000L,
                 (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? "mtp" : "main"),
                 (unsigned long long) ubatch_stage_seq(),
                 (uint32_t) ubatch.n_tokens,
                 st_apply_us / 1000.0,
                 st_buildreuse_us / 1000.0,
+                st_buildg_us / 1000.0,
+                st_allocg_us / 1000.0,
                 st_inputs_us / 1000.0,
                 st_launch_us / 1000.0,
+                st_sync_us / 1000.0,
                 total_ms,
                 unmeasured_ms,
                 fprintf_time_ms,
