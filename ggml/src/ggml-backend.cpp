@@ -702,10 +702,45 @@ void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void 
     }
 }
 
+// [STATE-EXTRACT] per-device transfer instrumentation for KV state saves (prompt cache
+// eviction): logs which path of ggml_backend_tensor_get_n ran, with volume and time.
+// Opt-in via LLAMA_STATE_EXTRACT_TRACE; silent by default. Recursion emits one line
+// per buft group, so a multi-GPU save shows up as separate lines per device.
+static bool state_extract_trace_enabled(void) {
+    static const bool enabled = ::getenv("LLAMA_STATE_EXTRACT_TRACE") != nullptr;
+    return enabled;
+}
+
+static void state_extract_log(const char * path, ggml_backend_buffer_t buf,
+        size_t n_tensors, uint64_t bytes, int64_t t_us) {
+    if (!state_extract_trace_enabled() || buf == NULL) {
+        return;
+    }
+
+    const char * dev = "unknown";
+    const ggml_backend_dev_t device = ggml_backend_buft_get_device(buf->buft);
+    if (device != NULL) {
+        dev = ggml_backend_dev_name(device);
+    }
+
+    fprintf(stderr, "[STATE-EXTRACT] get_n dev=%s path=%s n_tensors=%zu bytes=%.1fMB ms=%.1f\n",
+            dev, path, n_tensors, bytes / (1024.0 * 1024.0), t_us / 1000.0);
+}
+
 void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void * data,
         const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors) {
     if (n_tensors == 0) {
         return;
+    }
+
+    // [STATE-EXTRACT] timing bookkeeping (no-op unless the env var is set)
+    const bool se_on = state_extract_trace_enabled();
+    const int64_t se_t0 = se_on ? ggml_time_us() : 0;
+    uint64_t se_bytes = 0;
+    if (se_on) {
+        for (size_t i = 0; i < n_tensors; i++) {
+            se_bytes += sizes[i];
+        }
     }
 
     std::vector<void *> data_ptrs(n_tensors);
@@ -732,6 +767,7 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
 
     if (same_buft && buf->iface.get_tensor_n != NULL) {
         buf->iface.get_tensor_n(buf, tensors, data_ptrs.data(), offsets, sizes, n_tensors);
+        state_extract_log("batch", buf, n_tensors, se_bytes, se_on ? ggml_time_us() - se_t0 : 0);
         return;
     }
 
@@ -760,6 +796,8 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
 
             ggml_backend_tensor_get_n(g_tensors.data(), data, g_offsets.data(), g_sizes.data(), g_data_offsets.data(), g_tensors.size());
         }
+        // [STATE-EXTRACT] mixed path: children already logged per device; this is the parent's wall time
+        state_extract_log("mixed", buf, n_tensors, se_bytes, se_on ? ggml_time_us() - se_t0 : 0);
         return;
     }
 
@@ -768,12 +806,14 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
                 &base_offset, &size, &stride_tensor, &stride_data)) {
         ggml_backend_tensor_get_2d(tensors[0], data_ptrs[0], base_offset, size,
                 n_tensors, stride_tensor, stride_data);
+        state_extract_log("2d", buf, n_tensors, se_bytes, se_on ? ggml_time_us() - se_t0 : 0);
         return;
     }
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_tensor_get(tensors[i], data_ptrs[i], offsets[i], sizes[i]);
     }
+    state_extract_log("per-tensor", buf, n_tensors, se_bytes, se_on ? ggml_time_us() - se_t0 : 0);
 }
 
 void ggml_backend_tensor_memset(struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {

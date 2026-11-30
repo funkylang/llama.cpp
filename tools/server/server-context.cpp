@@ -370,13 +370,22 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        const bool se_on = ::getenv("LLAMA_STATE_EXTRACT_TRACE") != nullptr;
+
+        int64_t se_t0 = se_on ? ggml_time_us() : 0;
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        const int64_t se_alloc_ms = se_on ? (ggml_time_us() - se_t0) / 1000 : 0;
         if (cur == nullptr) {
             return false;
         }
 
+        se_t0 = se_on ? ggml_time_us() : 0;
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const int64_t se_get_tgt_ms = se_on ? (ggml_time_us() - se_t0) / 1000 : 0;
+
+        se_t0 = se_on ? ggml_time_us() : 0;
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        const int64_t se_get_dft_ms = se_on ? (ggml_time_us() - se_t0) / 1000 : 0;
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
             prompt_cache.states.pop_back();
@@ -384,6 +393,13 @@ struct server_slot {
         }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+        if (se_on) {
+            SLT_INF(*this, "[STATE-EXTRACT] prompt_save tok=%zu main=%.1fMB alloc=%lldms get_main=%lldms get_dft=%lldms total=%lldms\n",
+                    prompt.tokens.size(), cur_size_tgt / (1024.0 * 1024.0),
+                    (long long) se_alloc_ms, (long long) se_get_tgt_ms, (long long) se_get_dft_ms,
+                    (long long) ((ggml_time_us() - t_start) / 1000));
+        }
 
         return true;
     }

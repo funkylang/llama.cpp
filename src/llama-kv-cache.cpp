@@ -2415,6 +2415,13 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
     const auto & cells = v_cells[cr.strm];
 
+    // [STATE-EXTRACT] fragmentation fingerprint for KV state saves (env-gated):
+    // n_ranges = R. R=1 allows the batched/2D transfer paths; R>1 scatters writes.
+    if (getenv("LLAMA_STATE_EXTRACT_TRACE") != nullptr) {
+        LLAMA_LOG_INFO("[STATE-EXTRACT] kv_cache state_write_data strm=%u n_ranges=%zu n_cells=%u\n",
+                       (unsigned) cr.strm, cr.data.size(), cells.size());
+    }
+
     const uint32_t v_trans = this->v_trans ? 1 : 0;
     const uint32_t n_layer = layers.size();
 
