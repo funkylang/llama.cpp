@@ -2932,7 +2932,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         { "--keep-free" }, "R",
         string_format("keep a fraction of each device's memory free, e.g. 0.05 for 5%%; switches the fit procedure to the "
-                      "measured kv-split auto-sizing (unified KV pool + computed layer placement); 0 < R < 1"),
+                      "measured kv-split auto-sizing (KV pool + computed layer placement), for --kv-unified and "
+                      "--no-kv-unified pools alike; 0 < R < 1"),
         [](common_params & params, const std::string & value) {
             float r = -1.0f;
             try {

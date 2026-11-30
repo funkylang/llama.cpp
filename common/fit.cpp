@@ -1016,16 +1016,20 @@ enum common_params_fit_status common_fit_params(
             }
         }
     }
-    // unified KV pool requested: kv_unified with the pool size left to us (n_kv_cache == 0)
-    const bool unified_pool_requested = cparams->kv_unified && cparams->n_kv_cache == 0;
-
+    // context size explicitly set by the caller (--ctx-size or equivalent): when
+    // the kv-split later replaces it, we must say so rather than shrink silently
+    const bool n_ctx_auto = cparams->n_ctx == 0;
     // [FORK] the measured kv-split (placement + maximum pool in one run) is opt-in:
     // --keep-free <ratio> selects it and sets the per-device VRAM headroom it keeps.
-    // Without it, the standard fit procedure runs even for unified pools.
-    const bool kv_split_active = unified_pool_requested && keep_free_ratio >= 0.0f;
+    // It auto-sizes the KV pool for both pool modes — unified (n_kv_cache) and
+    // non-unified (per-stream context carved from n_seq_max) — plus layer placement.
+    // Without --keep-free the standard fit procedure runs; with a unified pool that
+    // has an explicit --kv-cache-size we keep the user's pool and skip auto-sizing.
+    const bool pool_left_to_us = cparams->kv_unified ? (cparams->n_kv_cache == 0) : true;
+    const bool kv_split_active = keep_free_ratio >= 0.0f && pool_left_to_us;
 
-    if (keep_free_ratio >= 0.0f && !unified_pool_requested) {
-        LOG_WRN("%s: --keep-free requires a unified KV pool without an explicit size, using the standard fit procedure instead\n", __func__);
+    if (keep_free_ratio >= 0.0f && !pool_left_to_us) {
+        LOG_WRN("%s: --keep-free with an explicit --kv-cache-size keeps the user's pool, using the standard fit procedure instead\n", __func__);
     }
 
     // [FORK] planning options for the unified kv-split API: allocated by libllama
@@ -1055,7 +1059,7 @@ enum common_params_fit_status common_fit_params(
                 llama_kv_split(paths_model[0].c_str(), mparams, cparams, kvfit_params.get(), 0 /* maximize */);
 
             if (!result || !result->ok) {
-                LOG_WRN("%s: not even a single padding unit of the unified KV pool fits, leaving pool size to context params\n",
+                LOG_WRN("%s: not even a single padding unit of the KV pool fits, leaving pool size to context params\n",
                         __func__);
             } else if (cparams->kv_unified) {
                 cparams->n_kv_cache = (uint32_t) result->n_cells;
@@ -1065,15 +1069,25 @@ enum common_params_fit_status common_fit_params(
                     cparams->n_ctx = cparams->n_kv_cache;
                 }
             } else if (result->n_ctx_per_stream > 0) {
-                // non-unified: the planner's pool is expressed through n_ctx — the
-                // runtime carves it into n_seq_max per-sequence slices. Apply the
-                // TOTAL; a loud warning was already emitted when the per-stream
-                // size fell below native context.
-                LOG_INF("%s: non-unified KV split — applying n_ctx = %d (total pool; %u sequences x context %u)\n",
-                        __func__, (int)result->n_cells,
+                // non-unified: there is no separate pool variable — KV sizing
+                // uses n_ctx_seq (per-sequence context) and the memory layer
+                // allocates n_seq_max x n_ctx cells. The planner already divided
+                // its total pool by n_seq_max; apply that per-stream value so the
+                // resulting physical pool matches what it measured fits. If the
+                // caller passed an explicit context size, flag that we are
+                // replacing it with the VRAM-derived one rather than silently
+                // shrinking it.
+                const uint32_t ctx_applied = (uint32_t) result->n_ctx_per_stream;
+                if (!n_ctx_auto && cparams->n_ctx != ctx_applied) {
+                    LOG_WRN("%s: WARNING: --keep-free kv-split replaces the explicit context size (%" PRIu32 ") with the VRAM-derived one (%" PRIu32 ")\n",
+                            __func__, cparams->n_ctx, ctx_applied);
+                }
+                LOG_INF("%s: non-unified KV split — applying n_ctx = %u (%u sequences x context %u)\n",
+                        __func__,
+                        (unsigned)ctx_applied,
                         (unsigned)(cparams->n_seq_max > 0 ? cparams->n_seq_max : 1),
-                        (unsigned)result->n_ctx_per_stream);
-                cparams->n_ctx = (uint32_t)result->n_cells;
+                        (unsigned)ctx_applied);
+                cparams->n_ctx = ctx_applied;
             }
 
             if (result && result->ok && !user_set_ngl && !user_set_split && result->layer_bounds != nullptr) {
