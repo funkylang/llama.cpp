@@ -89,6 +89,8 @@ static void usage(const char * prog) {
         "  --parallel P            parallel streams (plans 9 SSM rows each)\n"
         "  --checkpoints N         SSM state rows, single stream          [1]\n"
         "  --flash-attn / --no-flash-attn\n"
+        "  --kv-unified / --no-kv-unified   KV pool mode (unified: shared across\n"
+        "                                   streams; non-unified: per-stream slices)\n"
         "  --cache-type-k T        KV cache type for K    [f16]\n"
         "  --cache-type-v T        KV cache type for V    [f16]\n"
         "  --ubatch-size N         physical ubatch size     [512]\n"
@@ -110,6 +112,7 @@ int main(int argc, char ** argv) {
     bool flash_attn = true;
     bool verify = false;
     bool debug = false;
+    bool kv_unified = true;   // default: unified pool (shared across streams)
     uint32_t ubatch_size = 512;
 
     for (int i = 1; i < argc; ++i) {
@@ -124,6 +127,8 @@ int main(int argc, char ** argv) {
         else if (!strcmp(a, "--checkpoints"))  checkpoints_arg = atoi(argv[i]);
         else if (!strcmp(a, "--flash-attn"))   flash_attn      = true;
         else if (!strcmp(a, "--no-flash-attn"))flash_attn      = false;
+        else if (!strcmp(a, "--kv-unified"))   kv_unified      = true;
+        else if (!strcmp(a, "--no-kv-unified"))kv_unified      = false;
         else if (!strcmp(a, "--cache-type-k")) type_k          = kv_type_from_str(argv[i]);
         else if (!strcmp(a, "--cache-type-v")) type_v          = kv_type_from_str(argv[i]);
         else if (!strcmp(a, "--ubatch-size"))  ubatch_size     = (uint32_t)atoi(argv[i]);
@@ -156,7 +161,7 @@ int main(int argc, char ** argv) {
     mparams.load_mtp = true;   // inert without a nextn block; the plan decides MTP measurement
 
     struct llama_context_params cparams = llama_context_default_params();
-    cparams.kv_unified = true;  // the deployment model
+    cparams.kv_unified = kv_unified;  // from --kv-unified / --no-kv-unified
     cparams.n_ctx      = 0;     // natural context (library default) — the pool extends the cache, never the context
     cparams.n_batch    = 2048;
     cparams.n_ubatch   = ubatch_size;
@@ -214,5 +219,10 @@ int main(int argc, char ** argv) {
 
     fprintf(out(), "\nkv-fit clone: planning complete — pool %d cells%s\n",
             result->n_cells, verify ? ", verification run passed" : "");
+    if (result->n_ctx_per_stream > 0) {
+        fprintf(out(), "           non-unified: %u sequences x context %u cells\n",
+                (unsigned)(cparams.n_seq_max > 0 ? cparams.n_seq_max : 1),
+                (unsigned)result->n_ctx_per_stream);
+    }
     return 0;
 }

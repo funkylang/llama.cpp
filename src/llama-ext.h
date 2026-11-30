@@ -297,6 +297,10 @@ struct llama_kv_fit_result {
     uint32_t n_devices_planned;     // devices in the placement (0 on CPU-only deployments)
     const int32_t * layer_bounds;   // per-device first-layer boundaries (library-owned)
     char error_msg[512];            // why the deployment is not viable (when !ok)
+    // [FORK] non-unified only: the per-stream context size the planned pool
+    // affords (256-aligned), i.e. the runtime n_ctx_seq = n_cells / n_seq_max.
+    // 0 when unified or CPU-only. Informational — the pool is applied via n_ctx.
+    uint32_t n_ctx_per_stream;
 };
 
 LLAMA_API const struct llama_kv_fit_result * llama_kv_split(

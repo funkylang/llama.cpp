@@ -1057,21 +1057,31 @@ enum common_params_fit_status common_fit_params(
             if (!result || !result->ok) {
                 LOG_WRN("%s: not even a single padding unit of the unified KV pool fits, leaving pool size to context params\n",
                         __func__);
-            } else {
+            } else if (cparams->kv_unified) {
                 cparams->n_kv_cache = (uint32_t) result->n_cells;
                 if (cparams->n_ctx > cparams->n_kv_cache) {
                     LOG_WRN("%s: n_ctx (%" PRIu32 ") exceeds the maximum unified KV pool size (%" PRIu32 " cells), reducing it\n",
                             __func__, cparams->n_ctx, cparams->n_kv_cache);
                     cparams->n_ctx = cparams->n_kv_cache;
                 }
+            } else if (result->n_ctx_per_stream > 0) {
+                // non-unified: the planner's pool is expressed through n_ctx — the
+                // runtime carves it into n_seq_max per-sequence slices. Apply the
+                // TOTAL; a loud warning was already emitted when the per-stream
+                // size fell below native context.
+                LOG_INF("%s: non-unified KV split — applying n_ctx = %d (total pool; %u sequences x context %u)\n",
+                        __func__, (int)result->n_cells,
+                        (unsigned)(cparams->n_seq_max > 0 ? cparams->n_seq_max : 1),
+                        (unsigned)result->n_ctx_per_stream);
+                cparams->n_ctx = (uint32_t)result->n_cells;
+            }
 
-                if (!user_set_ngl && !user_set_split && result->layer_bounds != nullptr) {
-                    // tensor_layer_bounds points into library-owned storage, valid for the whole load
-                    mparams->tensor_layer_bounds = result->layer_bounds;
-                    mparams->n_gpu_layers        = -1;   // all layers on devices (loader idiom)
-                    mparams->tensor_split        = nullptr;
-                    auto_split_done               = true;
-                }
+            if (result && result->ok && !user_set_ngl && !user_set_split && result->layer_bounds != nullptr) {
+                // tensor_layer_bounds points into library-owned storage, valid for the whole load
+                mparams->tensor_layer_bounds = result->layer_bounds;
+                mparams->n_gpu_layers        = -1;   // all layers on devices (loader idiom)
+                mparams->tensor_split        = nullptr;
+                auto_split_done               = true;
             }
         }
 

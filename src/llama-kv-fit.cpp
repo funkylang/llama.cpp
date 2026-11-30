@@ -918,9 +918,12 @@ static bool kvfit_verify_plan(const char * path,
     LLAMA_LOG_PLANNING("\n      verification run: context size = %u\n", (unsigned)n_cells_planned);
 
     llama_context_params cp = *cparams_base;
-    cp.kv_unified = true;
+    // Verify in the shape production runs: n_ctx is the TOTAL pool size in both
+    // modes — unified shares it across sequences, non-unified carves it into
+    // n_seq_max slices itself (n_ctx_seq = PAD(n_ctx / n_seq_max)).
+    cp.kv_unified = cparams_base->kv_unified;
     cp.n_ctx      = n_cells_planned;
-    cp.n_kv_cache = 0;   // unified mode: pool follows n_ctx
+    cp.n_kv_cache = 0;   // pool follows n_ctx in both modes
 
     llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) {
@@ -1109,10 +1112,14 @@ static bool kvfit_measure(const char * path,
     // Deployment shape (batch sizes, KV types, streams, rollback rows) comes
     // from the caller's production params — measure what deployment will pay.
     llama_context_params cp = *cparams;
-    cp.kv_unified = true;
-    cp.n_ctx      = 16384;   // common deployment size (warmup prompt fits with room)
+    // Measure in the shape production runs (one context, N sequences). n_ctx is
+    // the TOTAL pool size in both modes — unified shares it across sequences,
+    // non-unified carves it into n_seq_max slices itself. No translation needed.
+    const uint32_t probe_cells   = 16384;   // total probe pool cells (common deployment size; warmup fits with room)
+    cp.kv_unified = cparams->kv_unified;
+    cp.n_ctx      = probe_cells;
     cp.n_kv_cache = 0;
-    const uint32_t n_ctx_measure = cp.n_ctx;
+    const uint32_t n_ctx_measure = probe_cells;   // total pool cells, for the decomposition
 
     std::vector<int32_t> prompt_tokens(strlen(WARMUP_TEXT) + 8);
     const int n_tok = llama_tokenize(
@@ -1141,7 +1148,7 @@ static bool kvfit_measure(const char * path,
             const uint64_t mtp_bpc = measure_mtp ? rates_now[i].mtp_kv_bytes_per_cell : 0;
             const uint64_t need_i = (uint64_t)n_ctx_measure * (rates_now[i].kv_bytes_per_cell + mtp_bpc);
             if (need_i > scan_now[i].free_bytes) {
-                LLAMA_LOG_ERROR("kvfit: warmup KV pool too large — GPU %zu needs %llu B for %u unified cells but only %llu B free\n",
+                LLAMA_LOG_ERROR("kvfit: warmup KV pool too large — GPU %zu needs %llu B for %u pool cells but only %llu B free\n",
                                 i, (unsigned long long)need_i, n_ctx_measure,
                                 (unsigned long long)scan_now[i].free_bytes);
                 llama_model_free(model);
@@ -1172,7 +1179,8 @@ static bool kvfit_measure(const char * path,
         const uint32_t hi_cells  = 2u * lo_cells;
         std::vector<uint64_t> compute_lo = kvfit_compute_by_device(ctx0, "main ctx, lo pool", debug, report);   // main ctx at lo
         
-        // Create hi-pool context for rate measurement (keep alive for MTP measurement too)
+        // Create hi-pool context for rate measurement (keep alive for MTP measurement too).
+        // n_ctx is the TOTAL pool size in both modes — same as the lo context above.
         llama_context_params cp_hi = cp;
         cp_hi.n_ctx = hi_cells;
         llama_context * ctx_hi_main = nullptr;
@@ -2109,6 +2117,38 @@ LLAMA_API const struct llama_kv_fit_result * llama_kv_split(
     g_kvfit_result.n_cells           = (int32_t)pool;
     g_kvfit_result.n_devices_planned = plan.cpu_only ? 0u : (uint32_t)g_kvfit_layer_bounds.size();
     g_kvfit_result.layer_bounds      = g_kvfit_layer_bounds.empty() ? nullptr : g_kvfit_layer_bounds.data();
+
+    // [FORK] Non-unified mode: the pool is expressed through n_ctx, which the
+    // runtime carves into n_seq_max per-sequence slices. The streams are never
+    // capped (the user's n_seq_max always stands); when the VRAM cannot hold
+    // native_ctx for every stream, the per-stream context is what shrinks —
+    // flag that LOUDLY so it is never a silent degradation.
+    g_kvfit_result.n_ctx_per_stream = 0;
+    if (!cparams->kv_unified && cparams->n_seq_max > 0) {
+        const uint32_t nsm = (uint32_t)cparams->n_seq_max;
+        uint32_t ctx_ps = pool / nsm;              // per-stream cells the pool affords
+        ctx_ps = (ctx_ps / 256u) * 256u;           // runtime n_ctx_seq alignment
+
+        g_kvfit_result.n_ctx_per_stream = ctx_ps;
+        if (plan.n_ctx_train > 0 && ctx_ps < plan.n_ctx_train) {
+            const uint32_t parallel_for_native = pool / (uint32_t)plan.n_ctx_train;
+            LLAMA_LOG_WARN("kv-split: WARNING — only %d pool cells fit in the available "
+                           "memory, so %u streams get a context of %u cells each.\n"
+                           "           The model's native context is %u — this deployment "
+                           "will NOT be able to run it.\n",
+                           (int)pool, (unsigned)nsm, (unsigned)ctx_ps,
+                           (unsigned)plan.n_ctx_train);
+            if (parallel_for_native > 0) {
+                LLAMA_LOG_WARN("           Restore it by increasing VRAM or lowering "
+                               "--parallel to at most %u.\n",
+                               (unsigned)parallel_for_native);
+            }
+        } else {
+            LLAMA_LOG_PLANNING("kv-split: non-unified — per-stream context %u cells for "
+                               "%u streams (native %u honored)\n",
+                               (unsigned)ctx_ps, (unsigned)nsm, (unsigned)plan.n_ctx_train);
+        }
+    }
 
     LLAMA_LOG_PLANNING("kv-split: pool %d cells%s — apply layer_bounds to the real load's params\n",
                        (int)pool, plan.cpu_only ? " (CPU-only deployment)" : "");
