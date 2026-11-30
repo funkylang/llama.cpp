@@ -776,59 +776,23 @@ struct server_slot {
     }
 
     void print_timings() const {
-        const double t_prompt_total = stats.t_prompt_ms();
-        const double t_gen_total    = stats.t_gen_ms();
-
-        const double n_prompt_second = stats.n_prompt_tps();
-
-        const double n_gen_second = stats.n_gen_tps();
-
-        SLT_INF(*this,
-                "prompt eval time = %10.2f ms / %5d tokens (%8.2f t/s)\n",
-                t_prompt_total, (int) stats.n_prompt_processed, n_prompt_second);
-
-        SLT_INF(*this,
-                "       eval time = %10.2f ms / %5d tokens (%8.2f t/s)\n",
-                t_gen_total, (int) stats.n_gen, n_gen_second);
-
-        SLT_INF(*this,
-                "      total time = %10.2f ms / %5d tokens\n",
-                t_prompt_total + t_gen_total, (int) (stats.n_prompt_processed + stats.n_gen));
-
-        SLT_INF(*this,
-                "   graphs reused = %10d\n",
-                llama_perf_context(ctx_tgt).n_reused);
-
-        SLT_INF(*this,
-                "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
-                llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
-
-        const int32_t n_draft_total       = stats.n_draft_tokens;
-        const int32_t n_draft_accepted    = stats.n_draft_accepted;
-        const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
-
-        if (n_draft_total > 0) {
-            const float  draft_ratio  = (float) n_draft_accepted / n_draft_total;
-            const double mean_acc_len = n_draft_verif_steps > 0 ? 1.0 + (double) n_draft_accepted / (double) n_draft_verif_steps : 1.0;
-
-            std::string acceptance_rates_per_pos;
-            if (n_draft_verif_steps > 0) {
-                for (size_t i = 0; i < n_accepted_per_pos.size(); ++i) {
-                    if (i > 0) {
-                        acceptance_rates_per_pos += ", ";
-                    }
-                    acceptance_rates_per_pos += string_format("%.3f", (double) n_accepted_per_pos[i] / (double) n_draft_verif_steps);
-                }
-            }
-
-            SLT_INF(*this,
-                    "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
-                    draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
-            SLT_TRC(*this,
-                    "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+        // one-line completion summary: every position decided during generation (no
+        // prefill) vs. the tokens kept. Each speculative round decides its main
+        // position plus all draft candidates, and the main token is always kept —
+        // so even zero draft acceptance leaves a positive fraction here
+        // (mtp = 3, all rejected -> 1/4 = 25%).
+        if (stats.n_gen == 0) {
+            return;   // nothing was generated for this task: no summary to report
         }
 
-        common_speculative_print_stats(spec);
+        const uint64_t n_rounds = stats.n_gen - stats.n_draft_accepted;   // one main token per round
+        const uint64_t n_evaluated = n_rounds + stats.n_draft_tokens;
+        const double acceptance    = 100.0 * (double) stats.n_gen / (double) n_evaluated;
+
+        SLT_INF(*this,
+                "completion request summary for #%d: %llu tokens generated, %llu tokens accepted (%.1f%%)\n",
+                id,
+                (unsigned long long) n_evaluated, (unsigned long long) stats.n_gen, acceptance);
     }
 
     json to_json(bool only_metrics = false) const {
