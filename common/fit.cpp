@@ -1069,25 +1069,25 @@ enum common_params_fit_status common_fit_params(
                     cparams->n_ctx = cparams->n_kv_cache;
                 }
             } else if (result->n_ctx_per_stream > 0) {
-                // non-unified: there is no separate pool variable — KV sizing
-                // uses n_ctx_seq (per-sequence context) and the memory layer
-                // allocates n_seq_max x n_ctx cells. The planner already divided
-                // its total pool by n_seq_max; apply that per-stream value so the
-                // resulting physical pool matches what it measured fits. If the
-                // caller passed an explicit context size, flag that we are
-                // replacing it with the VRAM-derived one rather than silently
-                // shrinking it.
-                const uint32_t ctx_applied = (uint32_t) result->n_ctx_per_stream;
-                if (!n_ctx_auto && cparams->n_ctx != ctx_applied) {
-                    LOG_WRN("%s: WARNING: --keep-free kv-split replaces the explicit context size (%" PRIu32 ") with the VRAM-derived one (%" PRIu32 ")\n",
-                            __func__, cparams->n_ctx, ctx_applied);
+                // non-unified: there is no separate pool variable — the KV layer
+                // sets n_ctx_seq (per-sequence context) = n_ctx / n_seq_max, so
+                // cparams->n_ctx IS the total physical pool. Apply the planner's
+                // measured total pool; the runtime carves it into per-stream
+                // slices of n_ctx_per_stream cells each. If the caller passed an
+                // explicit context size, flag that we are replacing it with the
+                // VRAM-derived one rather than silently shrinking it.
+                const uint32_t pool_applied  = (uint32_t) result->n_cells;
+                const uint32_t ctx_per_stream = (uint32_t) result->n_ctx_per_stream;
+                if (!n_ctx_auto && cparams->n_ctx != pool_applied) {
+                    LOG_WRN("%s: WARNING: --keep-free kv-split replaces the explicit context size (%" PRIu32 " total) with the VRAM-derived one (%" PRIu32 " total)\n",
+                            __func__, cparams->n_ctx, pool_applied);
                 }
-                LOG_INF("%s: non-unified KV split — applying n_ctx = %u (%u sequences x context %u)\n",
+                LOG_INF("%s: non-unified KV split — applying n_ctx = %u (total; %u sequences x context %u each)\n",
                         __func__,
-                        (unsigned)ctx_applied,
+                        (unsigned)pool_applied,
                         (unsigned)(cparams->n_seq_max > 0 ? cparams->n_seq_max : 1),
-                        (unsigned)ctx_applied);
-                cparams->n_ctx = ctx_applied;
+                        (unsigned)ctx_per_stream);
+                cparams->n_ctx = pool_applied;
             }
 
             if (result && result->ok && !user_set_ngl && !user_set_split && result->layer_bounds != nullptr) {
