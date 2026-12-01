@@ -848,7 +848,7 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;  // Track individual mappings for ROCm workaround
 #endif
     
-    explicit ggml_cuda_pool_vmm_ms(ggml_backend_cuda_context & ctx_ref, int device, int n_slots) :
+    explicit ggml_cuda_pool_vmm_ms(ggml_backend_cuda_context & ctx_ref, int device, int n_slots, size_t max_size_per_slot) :
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)),
         n_slots_total(n_slots),
@@ -858,7 +858,7 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
         // Reserve VA space for all slots upfront (virtual only, no physical pages yet)
         for (int s = 0; s < n_slots; ++s) {
             CUdeviceptr addr = 0;
-            size_t max_size = CUDA_POOL_VMM_MS_MAX_SIZE;
+            size_t max_size = max_size_per_slot;
             
             // Try to reserve VA space, reduce size if OOM
             CUresult err = cuMemAddressReserve(&addr, max_size, 0, 0, 0);
@@ -872,10 +872,10 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
                               device, s, err);
                 addr = 0;
                 max_size = 0;
-            } else if (max_size < CUDA_POOL_VMM_MS_MAX_SIZE) {
-                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: slot %d reserved %.2f GiB VA instead of %.2f GiB\n",
+            } else if (max_size < max_size_per_slot) {
+                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: slot %d reserved %.2f GiB VA instead of requested %.2f GiB\n",
                               device, s, max_size / (1024.0 * 1024.0 * 1024.0),
-                              CUDA_POOL_VMM_MS_MAX_SIZE / (1024.0 * 1024.0 * 1024.0));
+                              max_size_per_slot / (1024.0 * 1024.0 * 1024.0));
             }
             
             pool_addrs.push_back(addr);
@@ -1031,9 +1031,10 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
 
             // Verify LIFO: this must be the last-allocated block in this slot
             if ((offset + size) != mapped_bytes[s]) {
-                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: free() out of order for slot %d: "
-                              "ptr offset=%zu, offset+size=%zu, but mapped_bytes=%zu\n",
-                              device, s, offset, offset + size, mapped_bytes[s]);
+                GGML_ABORT(GGML_CUDA_NAME " pool_ms[%d]: free() called out of order for slot %d: "
+                           "freeing ptr at offset=%zu (size=%zu) but that is not the most recent allocation; "
+                           "top of stack is at offset+size=%zu, expected freed region to end at mapped_bytes=%zu",
+                           device, s, offset, size, offset + size, mapped_bytes[s]);
             }
 
             // Unmap physical memory for this specific chunk
@@ -1150,7 +1151,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
         fprintf(stderr, "[MS-VMM] new_pool_for_device: ENABLED - device %d, slots=%d, max_size=%.2f GiB, vmm_supported=%d\n",
                 device, n_slots, (double)max_size / (1024.0 * 1024.0 * 1024.0), 
                 ggml_cuda_info().devices[device].vmm);
-        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm_ms(ctx, device, n_slots));
+        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm_ms(ctx, device, n_slots, max_size));
     } else {
         fprintf(stderr, "[MS-VMM] new_pool_for_device: multi-slot disabled - device %d\n", device);
     }
