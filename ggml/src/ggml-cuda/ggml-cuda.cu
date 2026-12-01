@@ -831,6 +831,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
     }
 };
+#endif // defined(GGML_USE_VMM)
+
 // pool with virtual memory for multi-slot mode: N independent VA ranges that can grow/shrink independently
 #if defined(GGML_USE_VMM)
 struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
