@@ -1112,14 +1112,18 @@ static bool kvfit_measure(const char * path,
     // Deployment shape (batch sizes, KV types, streams, rollback rows) comes
     // from the caller's production params — measure what deployment will pay.
     llama_context_params cp = *cparams;
-    // Measure in the shape production runs (one context, N sequences). n_ctx is
-    // the TOTAL pool size in both modes — unified shares it across sequences,
-    // non-unified carves it into n_seq_max slices itself. No translation needed.
-    const uint32_t probe_cells   = 16384;   // total probe pool cells (common deployment size; warmup fits with room)
-    cp.kv_unified = cparams->kv_unified;
-    cp.n_ctx      = probe_cells;
+    const bool kv_unified_measure = cparams->kv_unified;
+    // probe_cells is PER-SEQUENCE in non-unified mode: the runtime carves n_ctx into
+    // n_seq_max slices (n_ctx_seq = PAD(n_ctx / n_seq_max)) and the warmup prompt
+    // (~5.8K tokens) must fit ONE sequence — a 16384-total pool with n_seq_max > 3
+    // overflowed it (decode failed at token 4096). With kv_unified all sequences
+    // share the pool, so per-sequence == total and the product is a no-op there.
+    const uint32_t probe_cells = 16384;
+    const uint32_t n_seq_max_measure = kv_unified_measure ? 1u : std::max(1u, cp.n_seq_max);
+    cp.kv_unified = kv_unified_measure;
+    cp.n_ctx      = probe_cells * n_seq_max_measure;
     cp.n_kv_cache = 0;
-    const uint32_t n_ctx_measure = probe_cells;   // total pool cells, for the decomposition
+    const uint32_t n_ctx_measure = probe_cells * n_seq_max_measure;   // ACTUAL total pool cells (decomposition input)
 
     std::vector<int32_t> prompt_tokens(strlen(WARMUP_TEXT) + 8);
     const int n_tok = llama_tokenize(
