@@ -14,6 +14,7 @@
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache-dsv4.h"
+#include "llama-kv-cache-paged.h"   // from matiaslin/llama.cpp PR #22569 (MIT)
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid-idx.h"
@@ -3035,7 +3036,8 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
-llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams,
+                                            ggml_backend_t backend_gpu, ggml_backend_t backend_cpu) const {
     llama_memory_i * res;
 
     // explicit physical KV pool size (--kv-cache-size), unified mode only: the shared pool may be
@@ -3623,24 +3625,51 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
+                        if (cparams.kv_paged) {
+                            // Paged KV cache — matiaslin/llama.cpp PR #22569 (MIT)
+                            GGML_ASSERT(!cparams.kv_unified && "conflicting parameters: kv_unified cannot be used with kv_paged.");
+                            GGML_ASSERT(cparams.n_ubatch == cparams.n_batch && "kv_paged requires n_ubatch == n_batch.");
+                            LLAMA_LOG_INFO("%s: Detected kv_paged=%d, creating llama_kv_cache_paged.\n", __func__, cparams.kv_paged);
+                            const uint32_t head_dim   = hparams.n_embd_head_v();
+                            const uint32_t n_head     = hparams.n_head_kv();
+                            const uint32_t n_layers   = hparams.n_layer();
+                            const uint32_t block_size = cparams.block_size;
 
-                        res = new llama_kv_cache(
-                                *this,
-                                params.no_alloc,
-                                hparams,
+                            const uint32_t n_gpu_blocks = cparams.n_gpu_blocks;
+                            const uint32_t n_cpu_blocks = cparams.n_cpu_blocks;
+                            const float    watermark    = cparams.kv_paged_watermark;
+
+                            auto * paged_cache = new llama_kv_cache_paged(head_dim, n_head, block_size, n_layers, cparams.n_ubatch, cparams.n_seq_max);
+                            GGML_ASSERT(paged_cache && "unable to create paged KV cache.");
+
+                            paged_cache->init(
+                                backend_gpu,
+                                backend_cpu,
                                 params.type_k,
-                                params.type_v,
-                                !cparams.flash_attn,
-                                cparams.offload_kqv,
-                                cparams.kv_unified,
-                                attn_kv_size,
-                                cparams.n_seq_max,
-                                hparams.n_swa,
-                                hparams.swa_type,
-                                nullptr,
-                                filter,
-                                nullptr,
-                                nullptr);
+                                n_gpu_blocks,
+                                n_cpu_blocks,
+                                watermark);
+
+                            res = paged_cache;
+                        } else {
+                            res = new llama_kv_cache(
+                                    *this,
+                                    params.no_alloc,
+                                    hparams,
+                                    params.type_k,
+                                    params.type_v,
+                                    !cparams.flash_attn,
+                                    cparams.offload_kqv,
+                                    cparams.kv_unified,
+                                    attn_kv_size,
+                                    cparams.n_seq_max,
+                                    hparams.n_swa,
+                                    hparams.swa_type,
+                                    nullptr,
+                                    filter,
+                                    nullptr,
+                                    nullptr);
+                        }
                     }
                 }
             }

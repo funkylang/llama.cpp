@@ -21,6 +21,12 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
 
+    // Paged KV cache (experimental) — from matiaslin/llama.cpp PR #22569 (MIT)
+    uint32_t block_size;         // tokens per physical KV block
+    uint32_t n_gpu_blocks;       // GPU block pool size
+    uint32_t n_cpu_blocks;       // CPU block pool size for swap-out
+    float    kv_paged_watermark; // percentage of GPU blocks reserved as safety margin [0, 0.1)
+
     float rope_freq_base;
     float rope_freq_scale;
 
@@ -50,6 +56,7 @@ struct llama_cparams {
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    bool kv_paged;
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

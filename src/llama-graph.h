@@ -34,6 +34,7 @@ class llama_kv_cache_msa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 class llama_kv_cache_iswa_context;
+class llama_kv_cache_paged_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
@@ -676,6 +677,37 @@ public:
     const llama_kv_cache_dsv4_context * mctx;
 };
 
+
+// Paged KV cache graph input — matiaslin/llama.cpp PR #22569 (MIT)
+class llm_graph_input_attn_kv_paged : public llm_graph_input_i {
+public:
+    llm_graph_input_attn_kv_paged(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            const llama_kv_cache_paged_context * mctx) :
+        hparams(hparams),
+        cparams(cparams),
+        mctx(mctx) {
+    }
+    ~llm_graph_input_attn_kv_paged() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // The tensors the attention kernel will actually use
+    ggml_tensor * paged_write_slots   = nullptr;
+    ggml_tensor * paged_block_table   = nullptr;
+    ggml_tensor * paged_context_lens  = nullptr;
+    ggml_tensor * paged_batch_offsets = nullptr;
+    ggml_tensor * paged_batch_lens    = nullptr;
+
+    int32_t last_n_tokens;
+
+    const llama_hparams hparams;
+    const llama_cparams cparams;
+
+    const llama_kv_cache_paged_context * mctx;
+};
 class llm_graph_input_attn_cross : public llm_graph_input_i {
 public:
     llm_graph_input_attn_cross(const llama_cross * cross) : cross(cross) {}
@@ -1328,6 +1360,20 @@ struct llm_graph_context {
     //
     // attention
     //
+    ggml_tensor * build_attn_mha_paged(
+             ggml_tensor * q,               // [n_embd_head, n_head, n_tokens]
+             ggml_tensor * k_cur,           // [n_embd_head, n_head_kv, n_tokens]
+             ggml_tensor * v_cur,           // [n_embd_head, n_head_kv, n_tokens]
+             ggml_tensor * k_cache,         // master K buffer
+             ggml_tensor * v_cache,         // master V buffer
+             ggml_tensor * block_table,     // [max_blocks, batch_size]
+             ggml_tensor * write_slots,     // [n_tokens]
+             ggml_tensor * context_lens,    // [batch_size]
+             ggml_tensor * batch_offsets,   // [batch_size]
+             ggml_tensor * batch_lens,      // [batch_size]
+                   float   kq_scale,
+                     int   block_size,
+                     int   max_blocks) const;
 
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
@@ -1341,6 +1387,22 @@ struct llm_graph_context {
                 int64_t   n_kv_max,
                   float   kq_scale,
                     int   il) const;
+
+    llm_graph_input_i * build_attn_inp_kv_auto() const;
+
+    ggml_tensor * build_attn(
+            llm_graph_input_i    * inp,
+            ggml_tensor          * wo,
+            ggml_tensor          * wo_b,
+            ggml_tensor          * wo_s,
+            ggml_tensor          * q_cur,
+            ggml_tensor          * k_cur,
+            ggml_tensor          * v_cur,
+            ggml_tensor          * kq_b,
+            ggml_tensor          * sinks,
+            ggml_tensor          * v_mla,
+            float                  kq_scale,
+            int                    il) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1448,6 +1510,22 @@ struct llm_graph_context {
     // note: the K cache is used as V (MLA-style attention)
     ggml_tensor * build_attn(
             llm_graph_input_attn_k_iswa * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * wo_s,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] optional
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens] optional
+            ggml_tensor * kq_b,
+            ggml_tensor * sinks, // [n_head_q]
+            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+                  float   kq_scale,
+                    int   il) const;
+
+    llm_graph_input_attn_kv_paged * build_attn_inp_kv_paged() const;   // paged KV cache (PR #22569)
+
+    ggml_tensor * build_attn(
+            llm_graph_input_attn_kv_paged * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
             ggml_tensor * wo_s,
