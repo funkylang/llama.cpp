@@ -936,23 +936,16 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
         const CUdeviceptr & base_addr = pool_addrs[slot_id];
         size_t & mapped = mapped_bytes[slot_id];
         
-        // Check if current allocation exceeds available mapped memory
-        if (size > (mapped - (mapped_bytes[slot_id] < mapped ? mapped - mapped_bytes[slot_id] : 0))) {
-            GGML_ABORT("Multi-slot pool: allocation from slot %d failed", slot_id);
+        // Check if allocation would exceed the VA limit for this slot
+        if ((mapped + size) > max_sizes[slot_id]) {
+            GGML_ABORT("Multi-slot pool: allocation of %zu bytes exceeds slot %d limit (%zu mapped + %zu requested > %zu max)", 
+                      size, slot_id, mapped, size, max_sizes[slot_id]);
+            return nullptr;
         }
         
-        // If we need more physical pages, map them now
-        if (size > (max_sizes[slot_id] - mapped)) {
-            const size_t new_mapped = mapped + size;
-            
-            #if defined(GGML_USE_HIP)
-                map_physical_range(slot_id, mapped, size);  // Returns void, internal CU_CHECKs handle errors
-            #else
-                map_physical_range(slot_id, mapped, size);
-            #endif
-            
-            mapped += size;
-        }
+        // Map physical memory for this allocation (always needed since we start with zero mapped)
+        map_physical_range(slot_id, mapped, size);
+        mapped += size;
         
         void * ptr = (void *) ((CUdeviceptr)((char *)(base_addr) + (mapped - size)));
         *actual_size = size;
