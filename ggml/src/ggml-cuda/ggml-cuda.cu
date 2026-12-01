@@ -891,7 +891,7 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
                     // ROCm workaround: unmap individual mappings
                     for (auto & mapping : mappings) {
                         if ((mapping.first >= pool_addrs[s]) && 
-                            (mapping.first < (pool_addrs[s] + max_sizes[s]))) {
+                            (mapping.first < (CUdeviceptr)((char *)(pool_addrs[s]) + max_sizes[s]))) {
                             CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
                         }
                     }
@@ -946,7 +946,7 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
             const size_t new_mapped = mapped + size;
             
             #if defined(GGML_USE_HIP)
-                CU_CHECK(map_physical_range(slot_id, mapped, size));
+                map_physical_range(slot_id, mapped, size);  // Returns void, internal CU_CHECKs handle errors
             #else
                 map_physical_range(slot_id, mapped, size);
             #endif
@@ -954,7 +954,7 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
             mapped += size;
         }
         
-        void * ptr = (void *) ((CUdeviceptr)(base_addr + (mapped - size)));
+        void * ptr = (void *) ((CUdeviceptr)((char *)(base_addr) + (mapped - size)));
         *actual_size = size;
         
         return ptr;
@@ -962,7 +962,7 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
     
     void map_physical_range(int slot_id, size_t offset, size_t size) {
         const CUdeviceptr & base_addr = pool_addrs[slot_id];
-        const CUdeviceptr target_addr = base_addr + offset;
+        const CUdeviceptr target_addr = (CUdeviceptr)((char *)(base_addr) + offset);
         
         // Create physical memory handle
         CUmemAllocationProp prop = {};
@@ -1034,7 +1034,7 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
         if (slot_id < 0 || slot_id >= (int)pool_addrs.size()) return;
         
         const CUdeviceptr & base_addr = pool_addrs[slot_id];
-        const CUdeviceptr target_addr = base_addr + offset;
+        const CUdeviceptr target_addr = (CUdeviceptr)((char *)(base_addr) + offset);
         
         CU_CHECK(cuMemUnmap(target_addr, size));
         
@@ -1087,6 +1087,22 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(ggml_backend_cuda_context & ctx,
                                                                                int                         device,
                                                                                [[maybe_unused]] int        stream_no) {
+    // Compile-time diagnostics
+    static bool printed_compile_info = false;
+    if (!printed_compile_info) {
+#ifdef GGML_USE_HIP
+        fprintf(stderr, "[MS-VMM-COMPILE] Backend: HIP\n");
+#else
+        fprintf(stderr, "[MS-VMM-COMPILE] Backend: CUDA/other\n");
+#endif
+#ifdef GGML_USE_VMM
+        fprintf(stderr, "[MS-VMM-COMPILE] GGML_USE_VMM: DEFINED\n");
+#else
+        fprintf(stderr, "[MS-VMM-COMPILE] GGML_USE_VMM: NOT DEFINED (legacy pool only)\n");
+#endif
+        printed_compile_info = true;
+    }
+    
     if (ggml_cuda_pool_debug_enabled()) {
         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_debug(device));
     }
