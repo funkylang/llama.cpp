@@ -1481,10 +1481,20 @@ struct ggml_backend_cuda_context {
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+    std::unique_ptr<ggml_cuda_pool> pool_ms_shared[GGML_CUDA_MAX_DEVICES]; // multi-slot mode: shared across all streams per device
 
     static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
+    bool ggml_cuda_ms_active = false;
 
     ggml_cuda_pool & pool(int device) {
+        if (ggml_cuda_ms_active) {
+            // Multi-slot mode: all streams on a device share one VMM pool with multiple slots
+            if (pool_ms_shared[device] == nullptr) {
+                pool_ms_shared[device] = new_pool_for_device(*this, device, 0);
+            }
+            return *pool_ms_shared[device];
+        }
+        // Standard mode: per-stream pools
         if (pools[device][curr_stream_no] == nullptr) {
             pools[device][curr_stream_no] = new_pool_for_device(*this, device, curr_stream_no);
         }

@@ -838,6 +838,9 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
     
     int device;
     int physical_device;
+    int n_slots_total;               // Total number of slots in this pool
+    int current_active_slot = 0;     // Which slot is currently active for allocation
+    ggml_backend_cuda_context & ctx;  // Reference to backend context (for querying curr_stream_no)
     std::vector<CUdeviceptr> pool_addrs;   // VA addresses for each slot
     std::vector<size_t> max_sizes;          // Max VA size reserved per slot
     std::vector<size_t> mapped_bytes;       // Currently mapped bytes per slot
@@ -846,9 +849,11 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;  // Track individual mappings for ROCm workaround
 #endif
     
-    explicit ggml_cuda_pool_vmm_ms(int device, int n_slots) :
+    explicit ggml_cuda_pool_vmm_ms(ggml_backend_cuda_context & ctx_ref, int device, int n_slots) :
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)),
+        n_slots_total(n_slots),
+        ctx(ctx_ref),
         granularity(ggml_cuda_info().devices[device].vmm_granularity) {
         
         // Reserve VA space for all slots upfront (virtual only, no physical pages yet)
@@ -905,11 +910,17 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
     }
     
     void * alloc(size_t size, size_t * actual_size) override {
-        // Multi-slot mode: allocate from a specific slot region
-        // The caller should pass the slot ID through a mechanism to be defined
-        // For now, default to slot 0
-        const int slot_id = 0;
-        return alloc_from_slot(slot_id, size, actual_size);
+        // Automatically use the current stream's corresponding slot for this allocation
+        current_active_slot = ctx.curr_stream_no % n_slots_total;
+        return alloc_from_slot(current_active_slot, size, actual_size);
+    }
+    
+    // Set which slot should be used for subsequent allocations (alternative to automatic routing)
+    void set_current_active_slot(int slot_id) {
+        if (slot_id < 0 || slot_id >= n_slots_total) {
+            GGML_ABORT("Multi-slot pool: invalid slot_id %d (max=%d)", slot_id, n_slots_total);
+        }
+        current_active_slot = slot_id;
     }
     
     void * alloc_from_slot(int slot_id, size_t size, size_t * actual_size) {
@@ -1085,7 +1096,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     if (ggml_cuda_ms_mode_enabled()) {
         int n_slots = ggml_cuda_ms_num_slots();
         GGML_LOG_INFO("%s: enabling multi-slot mode with %d slots\n", GGML_CUDA_NAME, n_slots);
-        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm_ms(device, n_slots));
+        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm_ms(ctx, device, n_slots));
     }
     
     if (ggml_cuda_info().devices[device].vmm) {
@@ -1099,6 +1110,9 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+#if defined(GGML_USE_VMM)
+    ggml_cuda_ms_active = ggml_cuda_ms_mode_enabled();
+#endif
 }
 
 #ifdef USE_CUDA_GRAPH
