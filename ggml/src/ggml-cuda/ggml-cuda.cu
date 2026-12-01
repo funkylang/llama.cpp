@@ -197,6 +197,22 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
+// Multi-slot VMM mode environment variables
+static bool ggml_cuda_ms_mode_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_MULTI_SLOT_MODE");
+    return enabled;
+}
+
+static int ggml_cuda_ms_num_slots() {
+    static const int n_slots = ggml_cuda_env_int("GGML_CUDA_MS_NUM_SLOTS", 4);
+    return n_slots;
+}
+
+static size_t ggml_cuda_ms_max_size_per_slot() {
+    static const size_t max_size = (size_t)ggml_cuda_env_int("GGML_CUDA_MS_MAX_SIZE_GB", 8) * (1024ULL * 1024ULL * 1024ULL);
+    return max_size;
+}
+
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
     cudaError_t err;
@@ -815,6 +831,216 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
     }
 };
+// pool with virtual memory for multi-slot mode: N independent VA ranges that can grow/shrink independently
+#if defined(GGML_USE_VMM)
+struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
+    static const size_t CUDA_POOL_VMM_MS_MAX_SIZE = 1ull << 35; // 32 GB per slot
+    
+    int device;
+    int physical_device;
+    std::vector<CUdeviceptr> pool_addrs;   // VA addresses for each slot
+    std::vector<size_t> max_sizes;          // Max VA size reserved per slot
+    std::vector<size_t> mapped_bytes;       // Currently mapped bytes per slot
+    size_t granularity;
+#if defined(GGML_USE_HIP)
+    std::vector<std::pair<CUdeviceptr, size_t>> mappings;  // Track individual mappings for ROCm workaround
+#endif
+    
+    explicit ggml_cuda_pool_vmm_ms(int device, int n_slots) :
+        device(device),
+        physical_device(ggml_cuda_get_physical_device(device)),
+        granularity(ggml_cuda_info().devices[device].vmm_granularity) {
+        
+        // Reserve VA space for all slots upfront (virtual only, no physical pages yet)
+        for (int s = 0; s < n_slots; ++s) {
+            CUdeviceptr addr = 0;
+            size_t max_size = CUDA_POOL_VMM_MS_MAX_SIZE;
+            
+            // Try to reserve VA space, reduce size if OOM
+            CUresult err = cuMemAddressReserve(&addr, max_size, 0, 0, 0);
+            while (err == CUDA_ERROR_OUT_OF_MEMORY && (max_size >> 1) >= granularity) {
+                max_size >>= 1;
+                err = cuMemAddressReserve(&addr, max_size, 0, 0, 0);
+            }
+            
+            if (err != CUDA_SUCCESS) {
+                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: failed to reserve VA for slot %d: error %d\\n",
+                              device, s, err);
+                addr = 0;
+                max_size = 0;
+            } else if (max_size < CUDA_POOL_VMM_MS_MAX_SIZE) {
+                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: slot %d reserved %.2f GiB VA instead of %.2f GiB\\n",
+                              device, s, max_size / (1024.0 * 1024.0 * 1024.0),
+                              CUDA_POOL_VMM_MS_MAX_SIZE / (1024.0 * 1024.0 * 1024.0));
+            }
+            
+            pool_addrs.push_back(addr);
+            max_sizes.push_back(max_size);
+            mapped_bytes.push_back(0);
+        }
+    }
+    
+    ~ggml_cuda_pool_vmm_ms() {
+        for (size_t s = 0; s < pool_addrs.size(); ++s) {
+            if (pool_addrs[s] != 0 && max_sizes[s] > 0) {
+                #if defined(GGML_USE_HIP)
+                    // ROCm workaround: unmap individual mappings
+                    for (auto & mapping : mappings) {
+                        if ((mapping.first >= pool_addrs[s]) && 
+                            (mapping.first < (pool_addrs[s] + max_sizes[s]))) {
+                            CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
+                        }
+                    }
+                #else
+                    // Standard CUDA: unmap the entire range if anything was mapped
+                    if (mapped_bytes[s] > 0) {
+                        CU_CHECK(cuMemUnmap(pool_addrs[s], mapped_bytes[s]));
+                    }
+                #endif
+                
+                // Free the reserved VA space
+                CU_CHECK(cuMemAddressFree(pool_addrs[s], max_sizes[s]));
+            }
+        }
+    }
+    
+    void * alloc(size_t size, size_t * actual_size) override {
+        // Multi-slot mode: allocate from a specific slot region
+        // The caller should pass the slot ID through a mechanism to be defined
+        // For now, default to slot 0
+        const int slot_id = 0;
+        return alloc_from_slot(slot_id, size, actual_size);
+    }
+    
+    void * alloc_from_slot(int slot_id, size_t size, size_t * actual_size) {
+        if (slot_id < 0 || slot_id >= (int)pool_addrs.size()) {
+            GGML_ABORT("Multi-slot pool: invalid slot_id %d", slot_id);
+            return nullptr;
+        }
+        
+        // Round up to alignment and granularity
+        const size_t alignment = 128;
+        size = alignment * ((size + alignment - 1) / alignment);
+        size = granularity * ((size + granularity - 1) / granularity);
+        
+        const CUdeviceptr & base_addr = pool_addrs[slot_id];
+        size_t & mapped = mapped_bytes[slot_id];
+        
+        // Check if current allocation exceeds available mapped memory
+        if (size > (mapped - (mapped_bytes[slot_id] < mapped ? mapped - mapped_bytes[slot_id] : 0))) {
+            GGML_ABORT("Multi-slot pool: allocation from slot %d failed", slot_id);
+        }
+        
+        // If we need more physical pages, map them now
+        if (size > (max_sizes[slot_id] - mapped)) {
+            const size_t new_mapped = mapped + size;
+            
+            #if defined(GGML_USE_HIP)
+                CU_CHECK(map_physical_range(slot_id, mapped, size));
+            #else
+                map_physical_range(slot_id, mapped, size);
+            #endif
+            
+            mapped += size;
+        }
+        
+        void * ptr = (void *) ((CUdeviceptr)(base_addr + (mapped - size)));
+        *actual_size = size;
+        
+        return ptr;
+    }
+    
+    void map_physical_range(int slot_id, size_t offset, size_t size) {
+        const CUdeviceptr & base_addr = pool_addrs[slot_id];
+        const CUdeviceptr target_addr = base_addr + offset;
+        
+        // Create physical memory handle
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = physical_device;
+        
+        CUmemGenericAllocationHandle handle;
+        CU_CHECK(cuMemCreate(&handle, size, &prop, 0));
+        
+        // Map at specific offset
+        CU_CHECK(cuMemMap(target_addr, size, 0, handle, 0));
+        
+        #if defined(GGML_USE_HIP)
+            mappings.push_back({target_addr, size});
+        #endif
+        
+        // Set access permissions
+        bool use_peer_access = ggml_cuda_p2p_enabled();
+        #if defined(GGML_USE_NCCL)
+            use_peer_access = true;
+        #endif
+        
+        if (use_peer_access) {
+            std::vector<CUmemAccessDesc> access_descs;
+            bool physical_seen[GGML_CUDA_MAX_DEVICES] = {};
+            const int device_count = ggml_cuda_info().device_count;
+            
+            for (int id = 0; id < device_count; ++id) {
+                const int id_physical = ggml_cuda_get_physical_device(id);
+                
+                if (id_physical != physical_device) {
+                    int can_access_peer = 0;
+                    CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id_physical, physical_device));
+                    if (!can_access_peer) continue;
+                }
+                
+                if (physical_seen[id_physical]) continue;
+                physical_seen[id_physical] = true;
+                
+                CUmemAccessDesc access = {};
+                access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                access.location.id = id_physical;
+                access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                access_descs.push_back(access);
+            }
+            
+            CU_CHECK(cuMemSetAccess(target_addr, size, access_descs.data(), access_descs.size()));
+        } else {
+            CUmemAccessDesc access = {};
+            access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            access.location.id = physical_device;
+            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            CU_CHECK(cuMemSetAccess(target_addr, size, &access, 1));
+        }
+        
+        // Release handle
+        CU_CHECK(cuMemRelease(handle));
+    }
+    
+    void free(void * ptr, size_t size) override {
+        // For now, multi-slot doesn't support individual frees (like the existing VMM pool)
+        // In a full implementation, we'd track per-slot usage
+        GGML_ABORT("Multi-slot pool: free() not yet implemented");
+    }
+    
+    // Public method to unmap and release physical memory from a specific slot
+    void unmap_slot_range(int slot_id, size_t offset, size_t size) {
+        if (slot_id < 0 || slot_id >= (int)pool_addrs.size()) return;
+        
+        const CUdeviceptr & base_addr = pool_addrs[slot_id];
+        const CUdeviceptr target_addr = base_addr + offset;
+        
+        CU_CHECK(cuMemUnmap(target_addr, size));
+        
+        #if defined(GGML_USE_HIP)
+            // Remove from mappings list
+            for (auto it = mappings.begin(); it != mappings.end(); ++it) {
+                if (it->first == target_addr && it->second == size) {
+                    mappings.erase(it);
+                    break;
+                }
+            }
+        #endif
+        
+        // Note: In a full implementation, we'd track mapped_bytes more precisely
+    }
+};
 #endif // defined(GGML_USE_VMM)
 
 // Debug pool for NVIDIA compute-sanitizer, e.g.
@@ -855,6 +1081,13 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_debug(device));
     }
 #if defined(GGML_USE_VMM)
+    // Multi-slot mode takes precedence over standard VMM pool
+    if (ggml_cuda_ms_mode_enabled()) {
+        int n_slots = ggml_cuda_ms_num_slots();
+        GGML_LOG_INFO("%s: enabling multi-slot mode with %d slots\n", GGML_CUDA_NAME, n_slots);
+        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm_ms(device, n_slots));
+    }
+    
     if (ggml_cuda_info().devices[device].vmm) {
         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
     }
