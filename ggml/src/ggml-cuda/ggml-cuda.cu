@@ -1038,7 +1038,7 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
             }
 
             // Unmap physical memory for this specific chunk
-            const CUdeviceptr target_addr = base_addr + offset;
+            const CUdeviceptr target_addr = (CUdeviceptr)((char *)(base_addr) + offset);
             CU_CHECK(cuMemUnmap(target_addr, size));
 
 #if defined(GGML_USE_HIP)
