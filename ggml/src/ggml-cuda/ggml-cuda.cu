@@ -1017,9 +1017,51 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
     }
     
     void free(void * ptr, size_t size) override {
-        // For now, multi-slot doesn't support individual frees (like the existing VMM pool)
-        // In a full implementation, we'd track per-slot usage
-        GGML_ABORT("Multi-slot pool: free() not yet implemented");
+        // Find which slot this pointer belongs to and unmap the physical pages for just this chunk.
+        // Follows the same LIFO (last-in-first-out) discipline as the standard VMM pool:
+        // deallocations must occur in reverse order of allocations per slot.
+        for (int s = 0; s < n_slots_total; ++s) {
+            if (pool_addrs[s] == 0 || max_sizes[s] == 0) continue;
+
+            const CUdeviceptr base_addr = pool_addrs[s];
+            const size_t offset = (size_t)((char *)ptr - (char *)base_addr);
+
+            // Is ptr within this slot's currently mapped range?
+            if (offset >= mapped_bytes[s]) continue;
+
+            // Verify LIFO: this must be the last-allocated block in this slot
+            if ((offset + size) != mapped_bytes[s]) {
+                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: free() out of order for slot %d: "
+                              "ptr offset=%zu, offset+size=%zu, but mapped_bytes=%zu\n",
+                              device, s, offset, offset + size, mapped_bytes[s]);
+            }
+
+            // Unmap physical memory for this specific chunk
+            const CUdeviceptr target_addr = base_addr + offset;
+            CU_CHECK(cuMemUnmap(target_addr, size));
+
+#if defined(GGML_USE_HIP)
+            // Remove from mappings list (ROCm workaround)
+            for (auto it = mappings.begin(); it != mappings.end(); ++it) {
+                if (it->first == target_addr && it->second == size) {
+                    mappings.erase(it);
+                    break;
+                }
+            }
+#endif
+
+            mapped_bytes[s] -= size;
+
+#ifdef DEBUG_CUDA_MALLOC
+            printf("%s pool_ms[%d]: slot %d freed %zu bytes at %p (offset=%zu, remaining_mapped=%zu)\n",
+                   GGML_CUDA_NAME, device, s, size, ptr, offset, mapped_bytes[s]);
+#endif
+
+            return;
+        }
+
+        // Pointer not found in any slot's mapped range — something is off.
+        GGML_ABORT(GGML_CUDA_NAME " pool_ms[%d]: free() called with unknown pointer %p (size=%zu)", device, ptr, size);
     }
     
     // Public method to unmap and release physical memory from a specific slot
