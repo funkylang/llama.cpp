@@ -7,7 +7,7 @@ __device__ __forceinline__ float block_reduce_sum_full(float val, float * __rest
 
     // warp-level reduce
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xffffffffu, val, offset);
+        val += __shfl_down_sync(GGML_CUDA_FULL_THREAD_MASK, val, offset);
     }
     // Each warp's lane 0 depositits partial sum into shared memory
     if (lane == 0) {
@@ -19,7 +19,7 @@ __device__ __forceinline__ float block_reduce_sum_full(float val, float * __rest
     float warp_val = (tid < n_warps) ? smem[tid] : 0.0f;
     if (warp_id == 0) {
         for (int offset = 16; offset > 0; offset >>= 1) {
-            warp_val += __shfl_down_sync(0xffffffffu, warp_val, offset);
+            warp_val += __shfl_down_sync(GGML_CUDA_FULL_THREAD_MASK, warp_val, offset);
         }
         if (lane == 0) {
             smem[0] = warp_val;
@@ -196,7 +196,8 @@ void ggml_cuda_op_paged_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     // https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html
     if (smem_bytes > 48 * 1024) {
         GGML_ASSERT(smem_bytes <= 96 * 1024 && "smem exceeds 96KB limit");
-        CUDA_CHECK(cudaFuncSetAttribute(paged_attention_decode_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        CUDA_CHECK(cudaFuncSetAttribute((const void *) paged_attention_decode_kernel,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         (int) smem_bytes));
     }
 
