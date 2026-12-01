@@ -864,12 +864,12 @@ struct ggml_cuda_pool_vmm_ms : public ggml_cuda_pool {
             }
             
             if (err != CUDA_SUCCESS) {
-                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: failed to reserve VA for slot %d: error %d\\n",
+                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: failed to reserve VA for slot %d: error %d\n",
                               device, s, err);
                 addr = 0;
                 max_size = 0;
             } else if (max_size < CUDA_POOL_VMM_MS_MAX_SIZE) {
-                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: slot %d reserved %.2f GiB VA instead of %.2f GiB\\n",
+                GGML_LOG_WARN(GGML_CUDA_NAME " pool_ms[%d]: slot %d reserved %.2f GiB VA instead of %.2f GiB\n",
                               device, s, max_size / (1024.0 * 1024.0 * 1024.0),
                               CUDA_POOL_VMM_MS_MAX_SIZE / (1024.0 * 1024.0 * 1024.0));
             }
