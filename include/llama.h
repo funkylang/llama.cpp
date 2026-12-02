@@ -606,9 +606,18 @@ extern "C" {
     LLAMA_API void               llama_context_set_active_memory(struct llama_context * ctx, llama_memory_t mem);
 
     // Multi-slot KV cache management
-    // Create a memory object backed by the given external allocator instead of allocating new buffers internally
-    // The memory must be freed with llama_memory_free when no longer needed
-    LLAMA_API llama_memory_t     llama_memory_create_with_alloc(const struct llama_model * model, void * external_allocator);
+    // Create an additional memory for this context, backed by the given external allocator,
+    // with the same KV configuration as the context's own memory (so it can be swapped in via
+    // llama_context_set_active_memory). The external allocator must outlive the returned memory.
+    // The memory must be freed with llama_memory_free when no longer needed.
+    LLAMA_API llama_memory_t     llama_memory_create_with_alloc(const struct llama_context * ctx, void * external_allocator);
+
+    // Free a memory object created with llama_memory_create_with_alloc (or any other
+    // standalone memory not owned by a context). The external allocator that backed the
+    // memory's KV buffers is NOT freed here; it must be released separately by the caller.
+    // Note: do not free a memory that is currently active on some context via
+    // llama_context_set_active_memory without first switching that context to another memory.
+    LLAMA_API void               llama_memory_free(llama_memory_t mem);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);

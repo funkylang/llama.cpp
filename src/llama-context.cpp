@@ -200,6 +200,9 @@ llama_context::llama_context(
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
+    // fork multi-slot: preserve the caller's params for building matching secondary memories
+    init_params = params;
+
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
 
@@ -1076,6 +1079,35 @@ void llama_context::set_active_memory(llama_memory_t mem) {
     if (gf_res_reserve) {
         gf_res_reserve->reset();
     }
+}
+
+// fork multi-slot: build an additional memory that is dimensionally identical to this
+// context's own memory, but whose KV buffers come from the given external allocator.
+// Mirrors the constructor's params_mem construction (reading KV config from init_params)
+// so a secondary memory can be swapped in as the active memory via set_active_memory().
+llama_memory_t llama_context::create_secondary_memory(void * external_allocator) const {
+    if (!external_allocator) {
+        return nullptr;
+    }
+
+    auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(external_allocator);
+
+    // same KV configuration as this context's own memory, backed by the external allocator.
+    // n_kv_cache is 0: the physical pool size is governed by the allocator (its initial/grown
+    // cell count), not by a static override here.
+    llama_memory_params params_mem = {
+        /*.type_k     =*/ init_params.type_k,
+        /*.type_v     =*/ init_params.type_v,
+        /*.swa_full   =*/ init_params.swa_full,
+        /*.ctx_type   =*/ cparams.ctx_type,
+        /*.mem_other  =*/ llama_get_memory(cparams.ctx_other),
+        /*.no_alloc   =*/ model.no_alloc(),
+        /*.n_kv_cache =*/ 0,
+    };
+    params_mem.kv_alloc = alloc;
+
+    auto * mem_i = model.create_memory(params_mem, cparams);
+    return reinterpret_cast<llama_memory_t>(mem_i);
 }
 
 bool llama_context::memory_update(bool optimize) {
@@ -5114,23 +5146,29 @@ void llama_context_set_active_memory(llama_context * ctx, llama_memory_t mem) {
     ctx->set_active_memory(mem);
 }
 
-llama_memory_t llama_memory_create_with_alloc(const llama_model * model, void * external_allocator) {
-    if (!model || !external_allocator) {
+llama_memory_t llama_memory_create_with_alloc(const llama_context * ctx, void * external_allocator) {
+    if (!ctx || !external_allocator) {
         return nullptr;
     }
 
-    // Cast void* to the actual allocator type
-    auto * alloc = static_cast<llama_multi_slot_kv_allocator*>(external_allocator);
-
-    // Create memory params with our allocator
-    llama_memory_params params_mem = {};
-    params_mem.kv_alloc = alloc;
-
-    // In this translation unit (llama-context.cpp), llama-model.h is already included,
-    // so `model` sees the complete struct type here (not the opaque forward declaration
-    // from include/llama.h). We can call its member functions directly.
-    auto * mem_i = model->create_memory(params_mem, {});
+    // Delegate to the context: it builds a memory with its own KV configuration backed by
+    // the external allocator (see llama_context::create_secondary_memory).
+    auto * mem_i = ctx->create_secondary_memory(external_allocator);
     return reinterpret_cast<llama_memory_t>(mem_i);
+}
+
+void llama_memory_free(llama_memory_t mem) {
+    if (!mem) {
+        return;
+    }
+
+    // The memory's KV buffers may be externally owned (multi-slot mode via kv_alloc),
+    // in which case emplace_external() kept them out of the owned `bufs` vector so they
+    // are not freed here. A plain delete is safe and correct for both cases:
+    //   - internal buffers  -> released by llama_memory_bufs::~ via its bufs entries
+    //   - external buffers  -> left alone; the allocator (and server) owns their lifetime
+    //   - kv_alloc pointer  -> not owned by the memory; never deleted here
+    delete mem;
 }
 
 #ifdef __cplusplus

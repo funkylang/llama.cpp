@@ -62,6 +62,10 @@ struct llama_context {
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
+    // multi-slot mode: create an additional memory for this context, backed by an external
+    // allocator, with the exact KV configuration of this context (so it can be swapped in as
+    // the active memory via set_active_memory()). Non-owning wrt the allocator.
+    llama_memory_t create_secondary_memory(void * external_allocator) const;
 
     ggml_backend_sched_t get_sched() const;
 
@@ -344,6 +348,11 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+
+    // fork multi-slot: keep the caller's context params so secondary (per-slot) memories
+    // can be built with the identical KV configuration as this context's own memory.
+    // Only the KV-config fields are read from it (type_k/type_v/swa_full/ctx_type).
+    llama_context_params init_params;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
