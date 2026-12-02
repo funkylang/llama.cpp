@@ -66,9 +66,11 @@ int main(int argc, char ** argv) {
     CHECK(llama_get_memory(ctx1) == memB, "ctx1 still owns memB after switch (non-owning)");
 
     // decode on ctx0 using the switched-in memory: proves graphs rebind correctly.
+    // the token must be marked as an output, otherwise raw logits are not extracted
     llama_batch_ext * batch = llama_batch_ext_init(ctx0);
     CHECK(batch != nullptr, "batch_ext initialized");
-    llama_batch_ext_add_token(batch, /*seq_id=*/ 0, /*id=*/ 1);
+    const int32_t idx = llama_batch_ext_add_token(batch, /*seq_id=*/ 0, /*id=*/ 1);
+    CHECK(idx >= 0 && llama_batch_ext_set_output_logits(batch, idx, true), "token added and marked as output");
     int rc = llama_process(ctx0, LLAMA_PROCESS_TYPE_DECODE, batch);
     CHECK(rc == 0, "process(DECODE) succeeds on ctx0 after switching to memB");
     llama_batch_ext_free(batch);

@@ -618,6 +618,19 @@ extern "C" {
     // Note: do not free a memory that is currently active on some context via
     // llama_context_set_active_memory without first switching that context to another memory.
     LLAMA_API void               llama_memory_free(llama_memory_t mem);
+
+    // Multi-slot KV cache management
+    // Create an initialized external KV allocator sized to exactly fit this context's KV
+    // cache: the real bytes-per-cell for each participating device is read from the context's
+    // own memory layout (not a heuristic), and each device starts with `initial_cells` of
+    // capacity (grow on demand via ensure_cells). The returned allocator is ready to use
+    // (initial allocation performed). Returns nullptr if sizing or the initial allocation fails.
+    // Free with llama_kv_allocator_free(). Opaque handle: pass to
+    // llama_memory_create_with_alloc as external_allocator.
+    LLAMA_API void *             llama_context_create_kv_allocator(const struct llama_context * ctx, uint32_t initial_cells);
+    // Free an allocator created by llama_context_create_kv_allocator. Must be called after all
+    // memories that use it have been freed (their KV tensors point into the allocator's buffers).
+    LLAMA_API void               llama_kv_allocator_free(void * alloc);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);

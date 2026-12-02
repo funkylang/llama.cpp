@@ -169,6 +169,11 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // fork multi-slot: bytes of the attention KV cache per device. The external KV allocator
+    // (llama_multi_slot_kv_allocator) sizes its buffers by this number only - other memory
+    // components (recurrent state, ...) must not count toward it, since they never use it.
+    virtual std::map<ggml_backend_buffer_type_t, size_t> kv_breakdown() const { return memory_breakdown(); }
+
     //
     // state write/read
     //

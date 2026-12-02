@@ -71,6 +71,10 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // fork multi-slot: only the attention part uses the external KV allocator -
+    // the recurrent state is allocated internally and must not count toward its sizing
+    std::map<ggml_backend_buffer_type_t, size_t> kv_breakdown() const override { return mem_attn->memory_breakdown(); }
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

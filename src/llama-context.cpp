@@ -1110,6 +1110,36 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
     return reinterpret_cast<llama_memory_t>(mem_i);
 }
 
+std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config>
+llama_context::kv_alloc_configs(uint32_t initial_cells) const {
+    std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> configs;
+
+    // mirror create_memory: the pool this context's own memory was built with
+    const uint32_t kv_size = (cparams.kv_unified && init_params.n_kv_cache > 0) ?
+        GGML_PAD(init_params.n_kv_cache, 256u) : cparams.n_ctx_seq;
+
+    if (!memory || kv_size == 0 || initial_cells == 0) {
+        return configs;
+    }
+
+    // The context's own memory already reflects this exact KV layout, so read its per-device
+    // KV breakdown to derive bytes-per-cell (no heuristics). Every secondary memory created for
+    // multi-slot mode uses the same model + cparams and thus an identical layout, so these
+    // values size the external allocators correctly for those memories too. kv_breakdown()
+    // excludes non-KV components (recurrent state) that never use the external allocator.
+    for (const auto & [buft, bytes] : memory->kv_breakdown()) {
+        if (bytes == 0) {
+            continue;
+        }
+        llama_multi_slot_kv_device_config cfg;
+        cfg.bytes_per_cell = bytes / kv_size;
+        cfg.initial_cells  = initial_cells;
+        configs[buft]      = cfg;
+    }
+
+    return configs;
+}
+
 bool llama_context::memory_update(bool optimize) {
     if (!memory) {
         return false;
@@ -5169,6 +5199,29 @@ void llama_memory_free(llama_memory_t mem) {
     //   - external buffers  -> left alone; the allocator (and server) owns their lifetime
     //   - kv_alloc pointer  -> not owned by the memory; never deleted here
     delete mem;
+}
+
+void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t initial_cells) {
+    if (!ctx || initial_cells == 0) {
+        return nullptr;
+    }
+
+    auto configs = ctx->kv_alloc_configs(initial_cells);
+    if (configs.empty()) {
+        return nullptr;
+    }
+
+    auto * alloc = new llama_multi_slot_kv_allocator(configs);
+    if (!alloc->alloc_initial()) {
+        delete alloc;
+        return nullptr;
+    }
+
+    return static_cast<void *>(alloc);
+}
+
+void llama_kv_allocator_free(void * alloc) {
+    delete static_cast<llama_multi_slot_kv_allocator *>(alloc);
 }
 
 #ifdef __cplusplus

@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-multi-slot.h"  // fork multi-slot: external KV allocator sizing
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -66,6 +67,13 @@ struct llama_context {
     // allocator, with the exact KV configuration of this context (so it can be swapped in as
     // the active memory via set_active_memory()). Non-owning wrt the allocator.
     llama_memory_t create_secondary_memory(void * external_allocator) const;
+
+    // multi-slot mode: report the per-device configs needed to build an external KV allocator
+    // that exactly fits this context's KV cache. Reads the real bytes-per-cell from this context's
+    // own memory layout (no heuristics); each secondary memory we create later shares this exact
+    // layout, so these values apply to it as well. `initial_cells` is the starting capacity in
+    // cells for every device (it grows on demand). Empty if there is no usable KV memory yet.
+    std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> kv_alloc_configs(uint32_t initial_cells) const;
 
     ggml_backend_sched_t get_sched() const;
 
