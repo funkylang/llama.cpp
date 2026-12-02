@@ -204,3 +204,100 @@ bool llama_multi_slot_kv_buffer::write_back(const uint8_t * host, void * dev_bas
     ggml_backend_tensor_set(t, host, 0, n_bytes);
     return true;
 }
+
+// ============================================================================
+// Multi-device KV allocator implementation
+// ============================================================================
+
+llama_multi_slot_kv_allocator::llama_multi_slot_kv_allocator(
+    const std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> & device_configs) {
+    
+    for (const auto & [buft, config] : device_configs) {
+        devices_[buft] = { buft, config, nullptr };
+    }
+}
+
+llama_multi_slot_kv_allocator::~llama_multi_slot_kv_allocator() {
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer) {
+            delete dev_state.buffer;
+            dev_state.buffer = nullptr;
+        }
+    }
+}
+
+bool llama_multi_slot_kv_allocator::alloc_initial() {
+    for (auto & [buft, dev_state] : devices_) {
+        if (!dev_state.buffer) {
+            // Create a buffer instance with the device-specific config
+            llama_multi_slot_kv_config kv_cfg;
+            kv_cfg.bytes_per_cell = dev_state.config.bytes_per_cell;
+            
+            dev_state.buffer = new llama_multi_slot_kv_buffer(buft, kv_cfg);
+            
+            // Allocate initial region based on config's initial_cells
+            if (!dev_state.buffer->alloc(dev_state.config.initial_cells)) {
+                fprintf(stderr, "multi-slot-kv: FAILED to allocate initial region for device %s\n", 
+                       ggml_backend_buft_name(buft));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool llama_multi_slot_kv_allocator::ensure_cells(uint32_t cells) {
+    bool all_ok = true;
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && !dev_state.buffer->grow_to(cells)) {
+            fprintf(stderr, "multi-slot-kv: FAILED to grow device %s buffer to %u cells\n", 
+                   ggml_backend_buft_name(buft), cells);
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+ggml_backend_buffer_t llama_multi_slot_kv_allocator::get_buffer(ggml_backend_buffer_type_t buft) {
+    auto it = devices_.find(buft);
+    if (it == devices_.end()) {
+        return nullptr; // Unknown device type
+    }
+
+    auto & dev_state = it->second;
+
+    // If buffer not yet allocated, allocate initial region
+    if (!dev_state.buffer) {
+        llama_multi_slot_kv_config kv_cfg;
+        kv_cfg.bytes_per_cell = dev_state.config.bytes_per_cell;
+        
+        dev_state.buffer = new llama_multi_slot_kv_buffer(buft, kv_cfg);
+        
+        if (!dev_state.buffer->alloc(dev_state.config.initial_cells)) {
+            fprintf(stderr, "multi-slot-kv: FAILED to allocate initial region for device %s\n", 
+                   ggml_backend_buft_name(buft));
+            return nullptr;
+        }
+    }
+
+    return dev_state.buffer->buffer(); // Access the internal buffer via public method
+}
+
+bool llama_multi_slot_kv_allocator::has_device(ggml_backend_buffer_type_t buft) const {
+    return devices_.find(buft) != devices_.end();
+}
+
+uint32_t llama_multi_slot_kv_allocator::cells_allocated() const {
+    uint32_t min_cells = 0xFFFFFFFF; // Start with max to find minimum
+    
+    for (const auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer) {
+            uint32_t cur_cells = dev_state.buffer->cells_allocated();
+            if (cur_cells < min_cells) {
+                min_cells = cur_cells;
+            }
+        }
+    }
+    
+    return (min_cells == 0xFFFFFFFF) ? 0 : min_cells; // Return 0 if no buffers allocated
+}

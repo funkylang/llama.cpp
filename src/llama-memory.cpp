@@ -67,27 +67,49 @@ bool llama_memory_status_is_fail(llama_memory_status status) {
 }
 
 //
-// llama_memory_bufs
-//
+// llama_memory_buf
 
+
+// allocate a single ctx buffer - for the memory instances that keep their own buffer layout
 ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, const char * name) {
     ggml_backend_buffer_ptr buf;
+    
     if (no_alloc) {
-        buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0)); // dummy buffer
+        // dummy buffer for measurement only
+        buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             t->buffer = buf.get(); // set dummy buffer so that the backend scheduler won't try to allocate the tensors
         }
     } else {
-        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft)); // real buffer
+        // real buffer allocation
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft));
     }
+    
     if (!buf) {
         throw std::runtime_error(std::string("failed to allocate buffer for ") + name);
     }
+    
     return buf;
 }
 
 ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name) {
-    ggml_backend_buffer_ptr buf = alloc_buf(ctx.get(), buft, no_alloc, name);
+    // allocate the tensors of ctx on buft, or attach a dummy buffer if no_alloc is set
+    ggml_backend_buffer_ptr buf;
+    
+    if (no_alloc) {
+        // dummy buffer for measurement only
+        buf.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+            t->buffer = buf.get(); // set dummy buffer so that the backend scheduler won't try to allocate the tensors
+        }
+    } else {
+        // real buffer allocation
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    }
+    
+    if (!buf) {
+        throw std::runtime_error(std::string("failed to allocate buffer for ") + name);
+    }
 
     // initialize the buffer to avoid NaNs in the padding
     ggml_backend_buffer_clear(buf.get(), 0);

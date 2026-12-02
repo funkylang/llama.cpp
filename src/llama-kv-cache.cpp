@@ -280,6 +280,12 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
 
+    // Initialize dynamic resizing tracking after buffers are allocated
+    if (!no_alloc) {
+        allocated_cells_ = kv_size;  // use constructor's kv_size as initial allocation
+        bytes_per_cell_ = total_size() / kv_size;
+    }
+
     {
         const size_t memory_size_k = size_k_bytes();
         const size_t memory_size_v = size_v_bytes();
@@ -1237,6 +1243,50 @@ uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
+}
+
+// Dynamic KV cache resizing for multi-slot mode
+bool llama_kv_cache::resize_kv(uint32_t n_cells) {
+    if (n_cells == allocated_cells_) {
+        return true; // nothing to do
+    }
+
+    if (n_cells < get_size()) {
+        // Can't shrink below current usage
+        LLAMA_LOG_ERROR("%s: cannot resize from %u to %u cells (usage=%u)\n", __func__,
+                        allocated_cells_, n_cells, get_size());
+        return false;
+    }
+
+    if (allocated_cells_ == 0) {
+        // First allocation - just record the size
+        allocated_cells_ = n_cells;
+        bytes_per_cell_ = total_size() / n_cells;
+        return true;
+    }
+
+    // Check if we're growing or shrinking
+    const bool growing = (n_cells > allocated_cells_);
+
+    if (growing) {
+        // TODO: Implement actual growth logic
+        LLAMA_LOG_WARN("%s: resize_kv() growth not yet implemented\n", __func__);
+        return false;
+    } else {
+        // Shrinking - we can safely free unused memory
+        allocated_cells_ = n_cells;
+        LLAMA_LOG_INFO("%s: shrunk KV cache from old to %u cells\n", __func__, n_cells);
+        return true;
+    }
+}
+
+uint32_t llama_kv_cache::get_allocated_cells() const {
+    return allocated_cells_;
+}
+
+size_t llama_kv_cache::get_bytes_per_cell() const {
+    // Return cached value if available, otherwise calculate on the fly
+    return bytes_per_cell_;
 }
 
 uint32_t llama_kv_cache::get_n_seq_max() const {

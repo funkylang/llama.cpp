@@ -210,6 +210,16 @@ public:
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
+    // Dynamic KV cache resizing for multi-slot mode
+    // Grow or shrink the allocated capacity to accommodate n_cells tokens
+    bool resize_kv(uint32_t n_cells);
+
+    // Get current allocated capacity in cells (tokens) - same as get_size() but more explicit for dynamic resizing
+    uint32_t get_allocated_cells() const;
+
+    // Get bytes used per cell (sum of K+V for this cache, all layers included)
+    size_t get_bytes_per_cell() const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
@@ -319,6 +329,10 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // Dynamic resizing support: track current allocated capacity and bytes per cell
+    uint32_t allocated_cells_ = 0;  // current allocation in cells
+    size_t   bytes_per_cell_  = 0;  // calculated once after buffer allocation
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

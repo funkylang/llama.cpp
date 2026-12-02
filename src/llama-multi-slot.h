@@ -4,6 +4,8 @@
 #include <ggml-backend.h>
 
 #include <cstdint>
+#include <map>
+#include <functional>
 
 // multi-slot-mode KV buffer (non-VMM variant)
 //
@@ -16,6 +18,9 @@
 //
 // Backend-portable: works with any ggml backend buffer type (CPU, CUDA, HIP, ...).
 // Data movement uses memcpy on the CPU backend and ggml tensor primitives elsewhere.
+//
+// Multi-device variant: llama_multi_slot_kv_allocator owns multiple buffers (one per device),
+// each with its own bytes_per_cell contribution. Used when KV is tensor-split across GPUs.
 
 struct llama_multi_slot_kv_config {
     // bytes held per token across all layers (K + V) for this slot's model
@@ -57,6 +62,9 @@ public:
     uint32_t cells_used() const { return cells_used_; }
     size_t   bytes_used() const { return size_t(cells_used_) * config_.bytes_per_cell; }
 
+    // get the current backend buffer handle (for tensor placement)
+    ggml_backend_buffer_t buffer() const { return buffer_; }
+
 private:
     // copy n_bytes from one region to another; CPU uses memcpy, GPU wraps as temp tensors
     bool move_data(ggml_backend_buffer_t src_buf, void * src_base,
@@ -75,4 +83,64 @@ private:
 
     uint32_t cells_allocated_ = 0;            // capacity of the current allocation
     uint32_t cells_used_ = 0;                 // live tokens stored so far
+};
+
+// ============================================================================
+// Multi-device KV allocator (for tensor-split across multiple GPUs)
+// ============================================================================
+// Owns a set of buffers, one per buffer type/device. Each device's region grows
+// independently with its own bytes_per_cell contribution. Used when KV layers
+// are distributed across devices (production scenario).
+//
+// The allocator is created by the server and passed down to memory creation.
+// When present in llama_memory_params, the KV cache uses its buffers instead of
+// allocating fresh per-context buffers via llama_memory_bufs::alloc_buf.
+
+struct llama_multi_slot_kv_device_config {
+    // bytes held per token on this device (sum of K+V for layers assigned here)
+    uint64_t bytes_per_cell = 0;
+    
+    // initial allocation in cells (rounded up to alloc_multiple_cells)
+    uint32_t initial_cells = 8192;
+};
+
+class llama_multi_slot_kv_allocator {
+public:
+    // Create an allocator for the given device configurations.
+    // Maps buffer types to their per-device cell configs.
+    explicit llama_multi_slot_kv_allocator(
+        const std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> & device_configs);
+
+    ~llama_multi_slot_kv_allocator();
+
+    // Non-copyable/movable (owns device buffers)
+    llama_multi_slot_kv_allocator(const llama_multi_slot_kv_allocator &) = delete;
+    llama_multi_slot_kv_allocator & operator=(const llama_multi_slot_kv_allocator &) = delete;
+
+    // Allocate initial regions for all devices based on their config's initial_cells.
+    // Returns false if any allocation fails.
+    bool alloc_initial();
+
+    // Grow all device buffers so they can each hold at least 'cells' tokens.
+    // Each device's region is sized as (cells * that_device's bytes_per_cell).
+    // Preserves existing data. Returns false only on OOM in Tier-2 evacuation.
+    bool ensure_cells(uint32_t cells);
+
+    // Get the current buffer for a device (allocates if needed)
+    ggml_backend_buffer_t get_buffer(ggml_backend_buffer_type_t buft);
+
+    // Check if a device has an active buffer
+    bool has_device(ggml_backend_buffer_type_t buft) const;
+
+    // Get current allocated cells across all devices (min across all, or 0 if none)
+    uint32_t cells_allocated() const;
+
+private:
+    struct device_state {
+        ggml_backend_buffer_type_t buft;
+        llama_multi_slot_kv_device_config config;
+        llama_multi_slot_kv_buffer * buffer = nullptr; // null until allocated
+    };
+
+    std::map<ggml_backend_buffer_type_t, device_state, std::less<>> devices_;
 };
