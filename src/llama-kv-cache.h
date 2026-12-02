@@ -116,7 +116,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // optional external allocator for multi-slot mode (uses its buffers instead of allocating fresh)
+       class llama_multi_slot_kv_allocator * kv_alloc = nullptr);
 
     ~llama_kv_cache() = default;
 
@@ -329,6 +331,9 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // external allocator for multi-slot mode (owns the KV buffers, we don't)
+    class llama_multi_slot_kv_allocator * kv_alloc_ = nullptr;
 
     // Dynamic resizing support: track current allocated capacity and bytes per cell
     uint32_t allocated_cells_ = 0;  // current allocation in cells

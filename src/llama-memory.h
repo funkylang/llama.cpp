@@ -15,6 +15,9 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+// Forward declaration for multi-slot KV allocator
+class llama_multi_slot_kv_allocator;
+
 
 struct llama_memory_params {
     // kv cache
@@ -33,6 +36,9 @@ struct llama_memory_params {
 
     // explicit physical KV cache size in tokens (unified mode only; 0 = derive from context params)
     uint32_t n_kv_cache;
+
+    // optional external allocator for multi-slot mode - when set, KV buffers are allocated by this allocator instead of internally
+    llama_multi_slot_kv_allocator * kv_alloc = nullptr;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -44,6 +50,11 @@ struct llama_memory_bufs {
     // allocate the tensors of ctx on buft, or attach a dummy buffer if no_alloc is set
     // returns the buffer, for logging
     ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
+
+    // For multi-slot mode: place tensors into an externally-provided buffer (from llama_multi_slot_kv_allocator)
+    // The buffer is NOT owned by this struct - it's managed externally
+    // Returns the external buffer, for logging
+    ggml_backend_buffer_t emplace_external(ggml_context_ptr ctx, ggml_backend_buffer_t external_buf);
 
     // allocate a single ctx buffer - for the memory instances that keep their own buffer layout
     static ggml_backend_buffer_ptr alloc_buf(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, const char * name);
@@ -61,6 +72,9 @@ struct llama_memory_bufs {
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
     const bool no_alloc;
+    
+    // Track whether we're using external buffers (managed by llama_multi_slot_kv_allocator)
+    bool use_external_buffers = false;
 };
 
 enum llama_memory_status {

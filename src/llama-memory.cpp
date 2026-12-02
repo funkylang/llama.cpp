@@ -119,6 +119,39 @@ ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_back
     return bufs.back().second.get();
 }
 
+ggml_backend_buffer_t llama_memory_bufs::emplace_external(ggml_context_ptr ctx, ggml_backend_buffer_t external_buf) {
+    // Place tensors into an externally-provided buffer using tallocr
+    // The buffer is owned by llama_multi_slot_kv_allocator, not by us
+    
+    if (!external_buf) {
+        throw std::runtime_error("failed to place tensors in external buffer: null external_buf");
+    }
+    
+    // Use tallocr to allocate tensors within the external buffer
+    struct ggml_tallocr tallocr = ggml_tallocr_new(external_buf);
+    
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        if (t->data == NULL) {  // only allocate tensors that don't have data yet
+            if (t->view_src == NULL) {
+                if (ggml_tallocr_alloc(&tallocr, t) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("failed to allocate tensor in external buffer");
+                }
+            } else if (t->buffer == NULL) {
+                if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("failed to initialize view tensor in external buffer");
+                }
+            }
+        }
+    }
+    
+    // Store context and mark as using external buffers
+    // We don't add to bufs because we don't own the external buffer
+    // The tensors already point to their data via t->data, so they'll work normally
+    use_external_buffers = true;
+    
+    return external_buf;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_bufs::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, buf] : bufs) {

@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-multi-slot.h"
 
 #include <algorithm>
 #include <cassert>
@@ -80,10 +81,11 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+             class llama_multi_slot_kv_allocator * kv_alloc) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
-    attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
+    attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc), kv_alloc_(kv_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
     v_cells(*v_cells_impl) {
@@ -275,9 +277,25 @@ llama_kv_cache::llama_kv_cache(
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
-
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        if (kv_alloc_ && !no_alloc) {
+            // Use external allocator's buffer for multi-slot mode
+            ggml_backend_buffer_t ext_buf = kv_alloc_->get_buffer(buft);
+            if (ext_buf) {
+                ggml_backend_buffer_t buf = ctxs_bufs.emplace_external(std::move(ctx), ext_buf);
+                LLAMA_LOG_INFO("%s: %10s KV buffer (external) size = %8.2f MiB\n", __func__, 
+                    ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+            } else {
+                // Fallback to normal allocation if allocator doesn't have this device
+                ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+                LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, 
+                    ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+            }
+        } else {
+            // Normal allocation
+            ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+            LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, 
+                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        }
     }
 
     // Initialize dynamic resizing tracking after buffers are allocated
