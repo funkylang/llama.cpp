@@ -39,7 +39,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* fork multi-slot: external allocator for the attention part only */
+       class llama_multi_slot_kv_allocator * kv_alloc = nullptr);
 
     ~llama_memory_hybrid() = default;
 

@@ -171,6 +171,11 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // fork multi-slot: true when this cache's KV buffers were placed in an externally-owned
+    // buffer (llama_multi_slot_kv_allocator) instead of being allocated internally. The buffers
+    // are not in ctxs_bufs.bufs (not owned), so this is the way callers detect that path.
+    bool uses_external_buffers() const { return ctxs_bufs.use_external_buffers; }
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.

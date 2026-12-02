@@ -3417,6 +3417,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 const bool mtp_on_hybrid_nemotron =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
 
+                // fork multi-slot: the per-slot KV allocators are sized from the MAIN context
+                // layout, so only main memories may use them - MTP/draft contexts keep their
+                // own buffers (they would not match the allocator sizing)
+                llama_multi_slot_kv_allocator * kv_alloc = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ?
+                    nullptr : params.kv_alloc;
+
                 if (llm_arch_is_recurrent(arch)) {
                     res = new llama_memory_recurrent(
                             *this,
@@ -3544,7 +3550,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* kv_alloc          */ kv_alloc);
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
@@ -3640,7 +3647,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 nullptr,
                                 filter,
                                 nullptr,
-                                nullptr);
+                                nullptr,
+                                "",
+                                false,
+                                kv_alloc);
                     }
                 }
             }
