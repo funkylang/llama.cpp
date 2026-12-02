@@ -568,7 +568,7 @@ llama_context::llama_context(
             /*.n_kv_cache=*/ params.n_kv_cache,
         };
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        memory = llama_memory_ptr(model.create_memory(params_mem, cparams), [](llama_memory_i * p) { delete p; });
     }
 
     llama_ctx_dbg_vram("after create_memory");
@@ -1055,6 +1055,26 @@ uint32_t llama_context::n_threads_batch() const {
 
 llama_memory_t llama_context::get_memory() const {
     return memory.get();
+}
+
+void llama_context::set_active_memory(llama_memory_t mem) {
+    // non-owning control: the caller (e.g. server multi-slot table) keeps ownership
+    // of every memory, so switching never frees a slot's KV data. Swapping `memory`
+    // here drops any previous pointer; if it was the context's own auto-created
+    // memory it is released now, and any prior no-op-controlled external one is not
+    // double-freed because its deleter is a no-op.
+    memory = llama_memory_ptr(mem, [](llama_memory_i *) {});
+
+    // graphs reference the previous memory's KV tensors; force them to rebind on
+    // the next reserve, and drop cached results so they are not reused across memories.
+    sched_need_reserve = true;
+    gf_res_prev_active = nullptr;
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    if (gf_res_reserve) {
+        gf_res_reserve->reset();
+    }
 }
 
 bool llama_context::memory_update(bool optimize) {
@@ -5083,6 +5103,14 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     }
 
     return ctx->get_memory();
+}
+
+void llama_context_set_active_memory(llama_context * ctx, llama_memory_t mem) {
+    if (!ctx) {
+        return;
+    }
+
+    ctx->set_active_memory(mem);
 }
 
 #ifdef __cplusplus

@@ -600,6 +600,10 @@ extern "C" {
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
+    // multi-slot mode: select which memory this context uses for its graphs and token
+    // processing. Non-owning: the caller keeps ownership of every memory. The cached
+    // graphs are invalidated and re-reserved against `mem` on the next graph reserve.
+    LLAMA_API void               llama_context_set_active_memory(struct llama_context * ctx, llama_memory_t mem);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);

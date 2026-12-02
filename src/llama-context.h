@@ -76,6 +76,13 @@ struct llama_context {
 
     llama_memory_t get_memory() const;
 
+    // multi-slot mode: select which memory this context uses for its graphs and
+    // token processing. The memory is controlled NON-OWNINGLY (the caller keeps
+    // ownership of every memory, so all slots' KV stays alive). Invalidates the
+    // cached graphs and marks the scheduler for re-reservation, so on the next
+    // sched_reserve() the graphs rebind to the new memory's tensors.
+    void set_active_memory(llama_memory_t mem);
+
     // return true if the memory was updated
     bool memory_update(bool optimize);
 
