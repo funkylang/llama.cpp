@@ -117,6 +117,14 @@ enum llama_example {
     LLAMA_EXAMPLE_COUNT,
 };
 
+// KV cache allocation mode (selected via --kv-cache)
+enum common_kv_cache_mode {
+    COMMON_KV_CACHE_MODE_UNIFIED          = 0, // single shared buffer across all sequences
+    COMMON_KV_CACHE_MODE_NON_UNIFIED      = 1, // per-sequence regions (default)
+    COMMON_KV_CACHE_MODE_MULTI_SLOT       = 2, // per-slot isolated dynamically-sized pools (no VMM)
+    COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM   = 3, // per-slot isolated pools via VMM mapping
+};
+
 enum common_sampler_type {
     COMMON_SAMPLER_TYPE_NONE        = 0,
     COMMON_SAMPLER_TYPE_DRY         = 1,
@@ -603,6 +611,11 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+
+    // KV cache allocation mode (--kv-cache); resolved against the legacy kv_unified flag at parse time
+    enum common_kv_cache_mode kv_cache_mode          = COMMON_KV_CACHE_MODE_NON_UNIFIED;
+    bool kv_cache_mode_explicit                      = false; // --kv-cache was explicitly given on the CLI
+    bool kv_unified_flag_explicit                    = false; // -kvu/--no-kvu was explicitly given on the CLI
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation

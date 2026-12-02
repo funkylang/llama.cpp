@@ -1268,6 +1268,48 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
     return true;
 }
 
+// Human-readable name for a KV cache mode (for diagnostics)
+static const char * kv_cache_mode_name(enum common_kv_cache_mode m) {
+    switch (m) {
+        case COMMON_KV_CACHE_MODE_UNIFIED:       return "unified";
+        case COMMON_KV_CACHE_MODE_NON_UNIFIED:   return "non-unified";
+        case COMMON_KV_CACHE_MODE_MULTI_SLOT:    return "multi-slot";
+        case COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM:return "multi-slot-vmm";
+        default:                                 return "?";
+    }
+}
+
+// Resolve --kv-cache against the legacy -kvu/--no-kv-unified flag.
+// Rules (Michael, 2026-12-02):
+//   - if only one source is explicit, it wins
+//   - if both are explicit and disagree -> detailed error + abort (exit 1)
+// After resolution, the legacy kv_unified bool is synced from kv_cache_mode so all
+// pre-existing readers keep working unchanged.
+static void common_params_resolve_kv_cache(common_params & params) {
+    const bool mode_is_unified = (params.kv_cache_mode == COMMON_KV_CACHE_MODE_UNIFIED);
+
+    if (params.kv_cache_mode_explicit && params.kv_unified_flag_explicit) {
+        // Both given explicitly: they must agree.
+        if (mode_is_unified != params.kv_unified) {
+            fprintf(stderr,
+                "error: conflicting KV cache options\n"
+                "  --kv-cache %s           implies kv_unified = %s\n"
+                "  -kvu/--no-kv-unified    sets    kv_unified = %s\n"
+                "These two disagree. Either remove one of them, or make them consistent.\n",
+                kv_cache_mode_name(params.kv_cache_mode),
+                mode_is_unified ? "true (unified)" : "false (not unified)",
+                params.kv_unified ? "true (unified)" : "false (not unified)");
+            exit(1);
+        }
+    } else if (!params.kv_cache_mode_explicit && params.kv_unified_flag_explicit) {
+        // Only the legacy flag: derive the mode from it.
+        params.kv_cache_mode = params.kv_unified ? COMMON_KV_CACHE_MODE_UNIFIED : COMMON_KV_CACHE_MODE_NON_UNIFIED;
+    }
+
+    // Sync the canonical bool so existing kv_unified consumers stay correct.
+    params.kv_unified = (params.kv_cache_mode == COMMON_KV_CACHE_MODE_UNIFIED);
+}
+
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
     auto ctx_arg = common_params_parser_init(params, ex, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params
@@ -1298,6 +1340,8 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         fprintf(stderr, "%s\n", ex.what());
         exit(1); // for other exceptions, we exit with status code 1
     }
+
+    common_params_resolve_kv_cache(params);
 
     return true;
 }
@@ -1646,6 +1690,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_CACHE_SIZE").set_examples({ LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
+        { "--kv-cache" }, "{unified,non-unified,multi-slot,multi-slot-vmm}",
+        "KV cache allocation mode (default: non-unified).\n"
+        "conflicts with an explicit -kvu/--no-kv-unified that disagrees",
+        [](common_params & params, const std::string & value) {
+            if (value == "unified") {
+                params.kv_cache_mode = COMMON_KV_CACHE_MODE_UNIFIED;
+            } else if (value == "non-unified" || value == "nonunified") {
+                params.kv_cache_mode = COMMON_KV_CACHE_MODE_NON_UNIFIED;
+            } else if (value == "multi-slot") {
+                params.kv_cache_mode = COMMON_KV_CACHE_MODE_MULTI_SLOT;
+            } else if (value == "multi-slot-vmm") {
+                params.kv_cache_mode = COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM;
+            } else {
+                throw std::invalid_argument(
+                    "unknown --kv-cache value '" + value + "' "
+                    "(expected unified, non-unified, multi-slot or multi-slot-vmm)");
+            }
+            params.kv_cache_mode_explicit = true;
+        }
+    ).set_env("LLAMA_ARG_KV_CACHE").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
         {"-n", "--predict", "--n-predict"}, "N",
         string_format(
             ex == LLAMA_EXAMPLE_COMPLETION
@@ -1719,6 +1784,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
         [](common_params & params, bool value) {
             params.kv_unified = value;
+            params.kv_unified_flag_explicit = true;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
