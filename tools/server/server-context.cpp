@@ -24,6 +24,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
+#include "../../src/llama-multi-slot.h"  // for multi-slot KV allocator support
 
 #include <algorithm>
 #include <cstddef>
@@ -1146,6 +1147,23 @@ private:
     // slot coordination table: row lifecycle tracking + close->STOP routing (Phase 1)
     std::unique_ptr<server_slot_table> slot_table;
 
+    // Multi-slot mode support
+    // When kv_cache_mode == MULTI_SLOT, we use external allocators for KV caches
+    struct multi_slot_state {
+        bool enabled = false;
+        
+        // Per-device allocators (one per buffer type/GPU)
+        std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> allocators;
+        
+        // Per-slot memories (one per server_slot), using public API type
+        std::vector<llama_memory_t> slot_memories;
+        
+        // Current active slot index (for tracking which memory is bound)
+        int32_t active_slot = -1;
+    };
+    
+    multi_slot_state ms;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1540,6 +1558,64 @@ private:
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
+        }
+
+        // Initialize multi-slot mode if enabled
+        if (params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT || 
+            params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM) {
+            
+            ms.enabled = true;
+            SRV_INF("%s", "multi-slot mode enabled, initializing allocators...\n");
+
+            // Calculate bytes per cell for this model
+            const auto * model = llama_get_model(ctx_tgt);
+            if (!model) {
+                SRV_ERR("%s", "failed to get model for multi-slot mode\n");
+                return false;
+            }
+
+            // Get model dimensions to calculate cell size
+            // This is simplified - in practice you'd want a more accurate calculation
+            const int64_t n_layer = llama_model_n_layer(model);
+            
+            // Estimate bytes per cell (K + V for one token across all layers)
+            // Use a reasonable estimate based on typical model sizes
+            // For now, assume ~1KB per layer as a rough estimate (will be tuned later)
+            const uint64_t estimated_bytes_per_cell = 
+                static_cast<uint64_t>(n_layer) * 1024;
+
+            SRV_INF("multi-slot: estimated bytes per cell = %" PRIu64 " (layers=%" PRId64 ")\n", 
+                    estimated_bytes_per_cell, n_layer);
+
+            // For now, we'll create one allocator per slot (each with its own memory pool)
+            // In a more sophisticated implementation, you might share allocators across GPUs
+            for (int i = 0; i < params_base.n_parallel; i++) {
+                // Create device configuration (simplified - using CPU for now)
+                llama_multi_slot_kv_device_config dev_config;
+                dev_config.bytes_per_cell = estimated_bytes_per_cell;
+                dev_config.initial_cells = 8192; // Initial allocation of 8K tokens
+
+                std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> device_configs;
+                device_configs[ggml_backend_cpu_buffer_type()] = dev_config;
+
+                auto alloc = std::make_unique<llama_multi_slot_kv_allocator>(device_configs);
+
+                // Allocate initial memory
+                if (!alloc->alloc_initial()) {
+                    SRV_ERR("%s", "failed to allocate initial multi-slot KV buffer\n");
+                    return false;
+                }
+
+                SRV_INF("multi-slot: slot %d allocator initialized (%u cells allocated)\n", 
+                        i, alloc->cells_allocated());
+
+                ms.allocators.push_back(std::move(alloc));
+            }
+
+            // Create memories for each slot backed by their respective allocators
+            // Note: This requires access to model.create_memory() which isn't exposed via public API
+            // For now, we'll mark this as TODO and use the shared context memory instead
+            SRV_WRN("multi-slot: per-slot memory creation not yet implemented, falling back to shared KV\n");
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {
