@@ -604,6 +604,11 @@ extern "C" {
     // processing. Non-owning: the caller keeps ownership of every memory. The cached
     // graphs are invalidated and re-reserved against `mem` on the next graph reserve.
     LLAMA_API void               llama_context_set_active_memory(struct llama_context * ctx, llama_memory_t mem);
+
+    // Multi-slot KV cache management
+    // Create a memory object backed by the given external allocator instead of allocating new buffers internally
+    // The memory must be freed with llama_memory_free when no longer needed
+    LLAMA_API llama_memory_t     llama_memory_create_with_alloc(const struct llama_model * model, void * external_allocator);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);

@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-multi-slot.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -5111,6 +5112,25 @@ void llama_context_set_active_memory(llama_context * ctx, llama_memory_t mem) {
     }
 
     ctx->set_active_memory(mem);
+}
+
+llama_memory_t llama_memory_create_with_alloc(const llama_model * model, void * external_allocator) {
+    if (!model || !external_allocator) {
+        return nullptr;
+    }
+
+    // Cast void* to the actual allocator type
+    auto * alloc = static_cast<llama_multi_slot_kv_allocator*>(external_allocator);
+
+    // Create memory params with our allocator
+    llama_memory_params params_mem = {};
+    params_mem.kv_alloc = alloc;
+
+    // In this translation unit (llama-context.cpp), llama-model.h is already included,
+    // so `model` sees the complete struct type here (not the opaque forward declaration
+    // from include/llama.h). We can call its member functions directly.
+    auto * mem_i = model->create_memory(params_mem, {});
+    return reinterpret_cast<llama_memory_t>(mem_i);
 }
 
 #ifdef __cplusplus

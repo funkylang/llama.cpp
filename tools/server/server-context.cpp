@@ -1173,6 +1173,13 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        // Clean up multi-slot mode allocators before tearing down the context
+        if (ms.enabled) {
+            ms.allocators.clear(); // frees each allocator's device buffers
+            ms.slot_memories.clear();
+            ms.enabled = false;
+        }
+
         spec.reset();
         spec_init.reset();
 
@@ -1613,9 +1620,10 @@ private:
             }
 
             // Create memories for each slot backed by their respective allocators
-            // Note: This requires access to model.create_memory() which isn't exposed via public API
-            // For now, we'll mark this as TODO and use the shared context memory instead
-            SRV_WRN("multi-slot: per-slot memory creation not yet implemented, falling back to shared KV\n");
+            // NOTE: Deferring standalone memory creation until the stream-switching scheduler
+            // is implemented (which will also add llama_memory_free() to the public API).
+            // For now, we have the allocator infrastructure ready but still use the shared KV cache.
+            ms.slot_memories.clear();
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {

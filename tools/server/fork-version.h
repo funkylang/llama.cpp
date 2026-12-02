@@ -4,4 +4,4 @@
 // updated on every fork commit with the ACTUAL current time at update (strict ordering);
 // printed as the first startup message of llama-server so the running build can be identified
 
-static const char * FORK_VERSION = "2026-12-02 18:30:00 Add multi-slot mode allocators and buffer injection support";
+static const char * FORK_VERSION = "2026-12-02 19:55:55 Add llama_memory_create_with_alloc API + multi-slot cleanup";
