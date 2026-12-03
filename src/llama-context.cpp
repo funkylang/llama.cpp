@@ -1092,6 +1092,16 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
 
     auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(external_allocator);
 
+    // Size this memory's KV cache to the external allocator's actual cell capacity instead of
+    // the context's full n_ctx_seq: each secondary memory belongs to a single slot (one
+    // sequence), and its physical pool is governed by the allocator (growable via resize_kv).
+    // attn_kv_size derives from cparams.n_ctx_seq, so set it to the allocator's cells; with
+    // n_seq_max = 1 the KV bytes needed on each device are exactly
+    // cells_allocated() * bytes_per_cell, which fits that device's allocated region.
+    llama_cparams cp = cparams;
+    cp.n_ctx_seq = alloc->cells_allocated();
+    cp.n_seq_max = 1;
+
     // same KV configuration as this context's own memory, backed by the external allocator.
     // n_kv_cache is 0: the physical pool size is governed by the allocator (its initial/grown
     // cell count), not by a static override here.
@@ -1106,7 +1116,7 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
     };
     params_mem.kv_alloc = alloc;
 
-    auto * mem_i = model.create_memory(params_mem, cparams);
+    auto * mem_i = model.create_memory(params_mem, cp);
     return reinterpret_cast<llama_memory_t>(mem_i);
 }
 

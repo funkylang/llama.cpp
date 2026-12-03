@@ -1160,6 +1160,12 @@ private:
         
         // Current active slot index (for tracking which memory is bound)
         int32_t active_slot = -1;
+
+        // Sticky scheduler: lock onto a slot and keep serving it (prefill + generation)
+        // until its generation stops for any reason, then pick the next slot with pending
+        // work. Multi-slot mode never mixes slots in one llama_process — each round builds
+        // the batch for the focused slot only (see pre_decode / update_slots).
+        int32_t sched_current = -1;   // locked slot, or -1 when none
     };
     
     multi_slot_state ms;
@@ -1173,10 +1179,16 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
-        // Clean up multi-slot mode allocators before tearing down the context
+        // Clean up multi-slot mode before tearing down the context: free each slot's memory
+        // first (it references its allocator's device buffers), then release the allocators.
         if (ms.enabled) {
-            ms.allocators.clear(); // frees each allocator's device buffers
+            for (llama_memory_t mem : ms.slot_memories) {
+                if (mem) {
+                    llama_memory_free(mem);
+                }
+            }
             ms.slot_memories.clear();
+            ms.allocators.clear(); // frees each allocator's device buffers
             ms.enabled = false;
         }
 
@@ -1596,11 +1608,21 @@ private:
                 ms.allocators.push_back(std::move(alloc));
             }
 
-            // Create memories for each slot backed by their respective allocators
-            // NOTE: Deferring standalone memory creation until the stream-switching scheduler
-            // is implemented (which will also add llama_memory_free() to the public API).
-            // For now, we have the allocator infrastructure ready but still use the shared KV cache.
-            ms.slot_memories.clear();
+            // Create one memory per slot, backed by that slot's allocator. These become the
+            // slots' actual KV storage: multi-slot decode switches the active memory to a
+            // slot's memory before processing it (see the sequential decode path), so each
+            // agent's KV state persists independently in its own pool.
+            ms.slot_memories.resize(params_base.n_parallel, nullptr);
+            for (int i = 0; i < params_base.n_parallel; i++) {
+                ms.slot_memories[i] = llama_memory_create_with_alloc(ctx_tgt, ms.allocators[i].get());
+                if (!ms.slot_memories[i]) {
+                    SRV_ERR("multi-slot: failed to create KV memory for slot %d\n", i);
+                    return false;
+                }
+
+                SRV_INF("multi-slot: slot %d memory ready (%u cells)\n",
+                        i, ms.allocators[i]->cells_allocated());
+            }
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {
