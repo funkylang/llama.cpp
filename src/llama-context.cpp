@@ -1114,11 +1114,16 @@ std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config>
 llama_context::kv_alloc_configs(uint32_t initial_cells) const {
     std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> configs;
 
-    // mirror create_memory: the pool this context's own memory was built with
-    const uint32_t kv_size = (cparams.kv_unified && init_params.n_kv_cache > 0) ?
-        GGML_PAD(init_params.n_kv_cache, 256u) : cparams.n_ctx_seq;
+    // Number of cells the context's own attention KV tensors hold — the divisor that
+    // turns total bytes into the true per-token cost. Non-unified mode stores n_seq_max
+    // slices of n_ctx_seq cells each (tensor ne = [embd, kv_size, n_stream]), so divide
+    // by that total; dividing by n_ctx_seq alone would inflate bytes_per_cell by
+    // n_seq_max and oversize every multi-slot allocation.
+    const uint64_t kv_cells = cparams.kv_unified ?
+        (init_params.n_kv_cache > 0 ? GGML_PAD(init_params.n_kv_cache, 256u) : cparams.n_ctx_seq) :
+        uint64_t(cparams.n_seq_max) * cparams.n_ctx_seq;
 
-    if (!memory || kv_size == 0 || initial_cells == 0) {
+    if (!memory || kv_cells == 0 || initial_cells == 0) {
         return configs;
     }
 
@@ -1132,7 +1137,7 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
             continue;
         }
         llama_multi_slot_kv_device_config cfg;
-        cfg.bytes_per_cell = bytes / kv_size;
+        cfg.bytes_per_cell = bytes / kv_cells;
         cfg.initial_cells  = initial_cells;
         configs[buft]      = cfg;
     }
