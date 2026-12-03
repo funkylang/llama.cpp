@@ -205,6 +205,91 @@ bool llama_multi_slot_kv_buffer::write_back(const uint8_t * host, void * dev_bas
     return true;
 }
 
+// Copy n_bytes from (src_buf, src_base) to (dst_buf, dst_base).
+// CPU: memcpy. GPU: wrap both regions as temp tensors bound to their buffers and tensor_copy.
+bool llama_multi_slot_kv_buffer::copy_range(
+        ggml_backend_buffer_t dst_buf, void * dst_base,
+        ggml_backend_buffer_t src_buf, const void * src_base, uint64_t n_bytes) {
+    if (n_bytes == 0) {
+        return true;
+    }
+    GGML_ASSERT(dst_base && src_base);
+
+    if (is_cpu_buft(buft_)) {
+        std::memcpy(dst_base, src_base, n_bytes);
+        return true;
+    }
+
+    temp_ctx ctx;
+    ggml_tensor * dst_t = wrap_region(ctx.c, dst_buf, dst_base, n_bytes);
+    ggml_tensor * src_t = wrap_region(ctx.c, src_buf, const_cast<void *>(src_base), n_bytes);
+    ggml_backend_tensor_copy(src_t, dst_t);
+    return true;
+}
+
+// Zero n_bytes at addr within buf. CPU: memset. GPU: wrap region as temp tensor + fill 0.
+bool llama_multi_slot_kv_buffer::clear_range(ggml_backend_buffer_t buf, void * addr, uint64_t n_bytes) {
+    if (n_bytes == 0) {
+        return true;
+    }
+    GGML_ASSERT(addr);
+
+    if (is_cpu_buft(buft_)) {
+        std::memset(addr, 0, n_bytes);
+        return true;
+    }
+
+    temp_ctx ctx;
+    ggml_tensor * t = wrap_region(ctx.c, buf, addr, n_bytes);
+    std::vector<float> zeros(n_bytes / 4, 0.0f);
+    ggml_backend_tensor_set(t, zeros.data(), 0, n_bytes);
+    return true;
+}
+
+bool llama_multi_slot_kv_buffer::grow_staged(uint32_t cells) {
+    if (staged_buf_) {
+        return true;  // already have a pending stage
+    }
+    const uint64_t needed = round_up((uint64_t)cells, config_.alloc_multiple_cells);
+    if (needed <= cells_allocated_) {
+        return true;  // already large enough — nothing to stage; caller checks has_staged()
+    }
+    const size_t nbytes = size_t(needed) * config_.bytes_per_cell;
+
+    ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft_, nbytes);
+    if (!new_buf) {
+        return false;
+    }
+    staged_buf_   = new_buf;
+    staged_base_  = ggml_backend_buffer_get_base(new_buf);
+    staged_cells_ = (uint32_t)needed;
+    return true;
+}
+
+bool llama_multi_slot_kv_buffer::grow_staged_commit() {
+    if (!staged_buf_) {
+        return false;
+    }
+    ggml_backend_buffer_free(buffer_);
+    buffer_          = staged_buf_;
+    base_            = staged_base_;
+    cells_allocated_ = staged_cells_;
+    staged_buf_      = nullptr;
+    staged_base_     = nullptr;
+    staged_cells_    = 0;
+    return true;
+}
+
+void llama_multi_slot_kv_buffer::grow_staged_abort() {
+    if (!staged_buf_) {
+        return;
+    }
+    ggml_backend_buffer_free(staged_buf_);
+    staged_buf_   = nullptr;
+    staged_base_  = nullptr;
+    staged_cells_ = 0;
+}
+
 // ============================================================================
 // Multi-device KV allocator implementation
 // ============================================================================
@@ -300,4 +385,84 @@ uint32_t llama_multi_slot_kv_allocator::cells_allocated() const {
     }
     
     return (min_cells == 0xFFFFFFFF) ? 0 : min_cells; // Return 0 if no buffers allocated
+}
+
+bool llama_multi_slot_kv_allocator::stage_grow(uint32_t cells) {
+    bool all_ok = true;
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && !dev_state.buffer->grow_staged(cells)) {
+            fprintf(stderr, "multi-slot-kv: FAILED to stage grow device %s to %u cells\n",
+                   ggml_backend_buft_name(buft), cells);
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+bool llama_multi_slot_kv_allocator::has_staged(ggml_backend_buffer_type_t buft) const {
+    auto it = devices_.find(buft);
+    return (it != devices_.end() && it->second.buffer && it->second.buffer->has_staged());
+}
+
+void * llama_multi_slot_kv_allocator::base_old(ggml_backend_buffer_type_t buft) const {
+    auto it = devices_.find(buft);
+    return (it != devices_.end() && it->second.buffer) ? it->second.buffer->base_old() : nullptr;
+}
+
+void * llama_multi_slot_kv_allocator::base_new(ggml_backend_buffer_type_t buft) const {
+    auto it = devices_.find(buft);
+    return (it != devices_.end() && it->second.buffer) ? it->second.buffer->base_new() : nullptr;
+}
+
+ggml_backend_buffer_t llama_multi_slot_kv_allocator::buffer_old(ggml_backend_buffer_type_t buft) const {
+    auto it = devices_.find(buft);
+    return (it != devices_.end() && it->second.buffer) ? it->second.buffer->buffer() : nullptr;
+}
+
+ggml_backend_buffer_t llama_multi_slot_kv_allocator::buffer_new(ggml_backend_buffer_type_t buft) const {
+    auto it = devices_.find(buft);
+    if (it == devices_.end() || !it->second.buffer) return nullptr;
+    return it->second.buffer->staged_buffer();
+}
+
+bool llama_multi_slot_kv_allocator::copy_range(
+        ggml_backend_buffer_type_t buft,
+        void * dst_base, const void * src_base, uint64_t n_bytes) {
+    auto it = devices_.find(buft);
+    if (it == devices_.end() || !it->second.buffer) return false;
+    return it->second.buffer->copy_range(
+            buffer_new(buft), dst_base, buffer_old(buft), src_base, n_bytes);
+}
+
+bool llama_multi_slot_kv_allocator::clear_range(
+        ggml_backend_buffer_type_t buft, void * base_addr, uint64_t n_bytes) {
+    auto it = devices_.find(buft);
+    if (it == devices_.end() || !it->second.buffer) return false;
+    // Zero in the NEW region if a stage is pending, else the live buffer.
+    ggml_backend_buffer_t buf = it->second.buffer->has_staged()
+        ? it->second.buffer->staged_buffer()
+        : it->second.buffer->buffer();
+    return it->second.buffer->clear_range(buf, base_addr, n_bytes);
+}
+
+bool llama_multi_slot_kv_allocator::stage_commit() {
+    bool all_ok = true;
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && dev_state.buffer->has_staged()) {
+            if (!dev_state.buffer->grow_staged_commit()) {
+                fprintf(stderr, "multi-slot-kv: FAILED to commit staged grow on device %s\n",
+                       ggml_backend_buft_name(buft));
+                all_ok = false;
+            }
+        }
+    }
+    return all_ok;
+}
+
+void llama_multi_slot_kv_allocator::stage_abort() {
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && dev_state.buffer->has_staged()) {
+            dev_state.buffer->grow_staged_abort();
+        }
+    }
 }

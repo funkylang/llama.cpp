@@ -1263,39 +1263,140 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
-// Dynamic KV cache resizing for multi-slot mode
+// Dynamic KV cache resizing for multi-slot mode.
+// Grows the cache (and its external backing buffer) so that at least n_cells fit, preserving
+// existing cell data and regenerating tensor shapes (graphs rebuild against the new dims).
 bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     if (n_cells == allocated_cells_) {
         return true; // nothing to do
     }
 
+    if (!kv_alloc_ || !ctxs_bufs.use_external_buffers) {
+        LLAMA_LOG_ERROR("%s: resize_kv() only supported for externally-allocated (multi-slot) KV\n", __func__);
+        return false;
+    }
+
     if (n_cells < get_size()) {
-        // Can't shrink below current usage
+        // Can't shrink below current usage.
         LLAMA_LOG_ERROR("%s: cannot resize from %u to %u cells (usage=%u)\n", __func__,
                         allocated_cells_, n_cells, get_size());
         return false;
     }
 
-    if (allocated_cells_ == 0) {
-        // First allocation - just record the size
+    if (n_cells <= allocated_cells_) {
+        // Already large enough in declared cells - just record the smaller target.
         allocated_cells_ = n_cells;
-        bytes_per_cell_ = total_size() / n_cells;
         return true;
     }
 
-    // Check if we're growing or shrinking
-    const bool growing = (n_cells > allocated_cells_);
+    const uint32_t new_kv = n_cells;
 
-    if (growing) {
-        // TODO: Implement actual growth logic
-        LLAMA_LOG_WARN("%s: resize_kv() growth not yet implemented\n", __func__);
+    // Number of live cells to migrate (high-water mark across sequences, capped at old size).
+    const uint32_t old_kv = allocated_cells_;
+    uint32_t used_count = 0;
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        const llama_pos pmax = seq_pos_max((llama_seq_id)s);
+        if (pmax >= 0) {
+            used_count = std::max(used_count, (uint32_t)(pmax + 1));
+        }
+    }
+    used_count = std::min(used_count, old_kv);
+
+    // Stage a larger physical allocation on every device. KV rows are placed layer-major so their
+    // byte offsets shift when kv_size grows; ggml_tallocr_alloc recomputes them correctly here.
+    if (!kv_alloc_->stage_grow(new_kv)) {
+        LLAMA_LOG_ERROR("%s: resize_kv() failed to stage larger KV buffer\n", __func__);
         return false;
-    } else {
-        // Shrinking - we can safely free unused memory
-        allocated_cells_ = n_cells;
-        LLAMA_LOG_INFO("%s: shrunk KV cache from old to %u cells\n", __func__, n_cells);
-        return true;
     }
+
+    bool all_ok = true;
+
+    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
+        ggml_backend_buffer_t new_buf = kv_alloc_->buffer_new(buft);
+        if (!new_buf) {
+            LLAMA_LOG_ERROR("%s: resize_kv() failed to obtain staged buffer for device\n", __func__);
+            all_ok = false;
+            continue;
+        }
+
+        // Collect base storage tensors (K/V rows per layer) in their original placement order.
+        std::vector<ggml_tensor *> storages;
+        std::vector<char *>        old_data_ptrs;
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
+             t = ggml_get_next_tensor(ctx.get(), t)) {
+            if (t->view_src == nullptr && ggml_nelements(t) > 0) {
+                storages.push_back(t);
+                old_data_ptrs.push_back(static_cast<char *>(t->data));
+            }
+        }
+
+        // Reshape each storage tensor to the new kv_size.
+        for (ggml_tensor * t : storages) {
+            t->ne[1] = (int64_t)new_kv;
+            t->nb[2] = (size_t)t->ne[0] * new_kv * t->nb[0];  // stream stride (n_stream==1: unused)
+        }
+
+        // Re-place in the NEW buffer using ggml_tallocr_alloc. This recomputes offsets with
+        // correct per-tensor padding, matching the initial emplace_external placement logic.
+        // The tensors were already allocated once (non-null buffer), so detach them first:
+        // ggml_backend_tensor_alloc asserts tensor->buffer == NULL before re-placing.
+        struct ggml_tallocr tallocr = ggml_tallocr_new(new_buf);
+        for (ggml_tensor * t : storages) {
+            t->buffer = nullptr;
+            t->data   = nullptr;  // old_data_ptrs[] already captured the source bytes
+            if (ggml_tallocr_alloc(&tallocr, t) != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: resize_kv() failed to place KV tensor in new buffer\n", __func__);
+                all_ok = false;
+            }
+        }
+
+        // Migrate live data and zero the added tail cells for each row.
+        for (size_t i = 0; i < storages.size(); ++i) {
+            ggml_tensor * const t   = storages[i];
+            const size_t nb1        = t->nb[1];   // per-cell byte stride (constant across the grow)
+            const size_t bytes_used = used_count * nb1;
+
+            if (!kv_alloc_->clear_range(buft, t->data, (size_t)new_kv * nb1)) {
+                LLAMA_LOG_ERROR("%s: resize_kv() clear failed for a KV row\n", __func__);
+                all_ok = false;
+            }
+            if (bytes_used > 0 && !kv_alloc_->copy_range(buft, t->data, old_data_ptrs[i], bytes_used)) {
+                LLAMA_LOG_ERROR("%s: resize_kv() copy failed for a KV row\n", __func__);
+                all_ok = false;
+            }
+        }
+
+        // Update stream views so their data pointers follow the moved storage tensors.
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
+             t = ggml_get_next_tensor(ctx.get(), t)) {
+            if (t->view_src == nullptr || ggml_nelements(t) == 0) {
+                continue;
+            }
+
+            // The view tracks its source's data pointer plus a fixed offset.
+            t->ne[1] = t->view_src->ne[1];  // match the grown cells dim
+            t->data  = static_cast<char *>(t->view_src->data) + t->view_offs;
+        }
+    }
+
+    if (!all_ok) {
+        kv_alloc_->stage_abort();
+        return false;
+    }
+
+    // Commit the staged buffers: old buffers are freed and new ones promoted. All tensor data
+    // pointers already point into the new buffers (via ggml_tallocr_alloc above).
+    if (!kv_alloc_->stage_commit()) {
+        LLAMA_LOG_ERROR("%s: resize_kv() failed to commit staged grow\n", __func__);
+        kv_alloc_->stage_abort();
+        return false;
+    }
+
+    allocated_cells_ = new_kv;
+    LLAMA_LOG_INFO("%s: grown KV cache %u -> %u cells (migrated %u used)\n",
+                   __func__, old_kv, new_kv, used_count);
+    return true;
 }
 
 uint32_t llama_kv_cache::get_allocated_cells() const {

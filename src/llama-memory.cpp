@@ -144,11 +144,13 @@ ggml_backend_buffer_t llama_memory_bufs::emplace_external(ggml_context_ptr ctx, 
         }
     }
     
-    // Store context and mark as using external buffers
-    // We don't add to bufs because we don't own the external buffer
-    // The tensors already point to their data via t->data, so they'll work normally
+    // Store the ggml context so its tensor metadata stays alive (the buffer is owned by the
+    // allocator, but the context holds the tensor structs we index into). Record the device
+    // type so consumers can map each ctx's rows to their allocator region on resize.
+    ext_ctxs.emplace_back(ggml_backend_buffer_get_type(external_buf), std::move(ctx));
+
     use_external_buffers = true;
-    
+
     return external_buf;
 }
 

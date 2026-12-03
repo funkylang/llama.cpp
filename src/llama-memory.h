@@ -71,6 +71,12 @@ struct llama_memory_bufs {
 
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
+    // fork multi-slot: when KV uses an external allocator buffer (emplace_external), the
+    // ggml contexts are kept alive HERE (not in bufs, whose buffer the caller doesn't own).
+    // Without this the context unique_ptrs would be destroyed, dangling every KV tensor.
+    // Each entry records its device type so consumers can map rows to their allocator region.
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> ext_ctxs;
+
     const bool no_alloc;
     
     // Track whether we're using external buffers (managed by llama_multi_slot_kv_allocator)

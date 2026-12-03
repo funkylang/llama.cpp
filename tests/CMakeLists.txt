@@ -448,6 +448,7 @@ endif()
 llama_build_and_test(test-multi-slot.cpp  LABEL behavior  LINK llama)
 llama_build_and_test(test-active-memory.cpp  LABEL behavior  LINK llama)
 llama_build_and_test(test-kv-alloc.cpp  LABEL behavior  LINK llama)
+llama_build_and_test(test-kv-alloc-resize.cpp  LABEL behavior  LINK llama)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)

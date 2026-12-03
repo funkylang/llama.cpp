@@ -65,7 +65,39 @@ public:
     // get the current backend buffer handle (for tensor placement)
     ggml_backend_buffer_t buffer() const { return buffer_; }
 
+    // ---- Staged (two-phase) growth for layout-aware migration by a caller ----
+    // A layout-aware consumer (llama_kv_cache) must migrate cell data between the old and
+    // new buffers itself, because KV rows are placed layer-major and their byte offsets
+    // shift when kv_size grows. These methods keep BOTH buffers alive until commit().
+    // grow_staged(cells): alloc a larger buffer (rounded up); on success both bases are valid.
+    //   Returns true even if already large enough (nothing staged) — caller must check needs_stage().
+    bool grow_staged(uint32_t cells);
+    // True if a stage is pending (a larger buffer was allocated, awaiting commit/abort).
+    bool has_staged() const { return staged_buf_ != nullptr; }
+    // Base of the OLD region (current tensors still point here) / NEW region.
+    void * base_old()  const { return base_; }
+    void * base_new()  const { return staged_base_ ? staged_base_ : base_; }
+    // The pending (newer) buffer handle, or null if nothing staged.
+    ggml_backend_buffer_t staged_buffer() const { return staged_buf_; }
+    // Backend buffer types for the old/new regions (same buft; used to pick copy strategy).
+    ggml_backend_buffer_type_t buft() const { return buft_; }
+    // Commit a pending stage: free old, promote new. No-op (false) if nothing staged.
+    bool grow_staged_commit();
+    // Abort a pending stage: free the new buffer, keep the old.
+    void grow_staged_abort();
+
+    // Backend-portable copy helper for the consumer's per-row migration (CPU memcpy / GPU
+    // tensor copy). Copies n_bytes from (src_buf, src_base) to (dst_buf, dst_base).
+    bool copy_range(ggml_backend_buffer_t dst_buf, void * dst_base,
+                    ggml_backend_buffer_t src_buf, const void * src_base, uint64_t n_bytes);
+    // Zero n_bytes at addr within the given buffer (CPU memset / GPU tensor set).
+    bool clear_range(ggml_backend_buffer_t buf, void * addr, uint64_t n_bytes);
+
 private:
+    ggml_backend_buffer_t staged_buf_ = nullptr;  // pending larger buffer
+    void *                staged_base_ = nullptr;
+    uint32_t              staged_cells_ = 0;
+
     // copy n_bytes from one region to another; CPU uses memcpy, GPU wraps as temp tensors
     bool move_data(ggml_backend_buffer_t src_buf, void * src_base,
                    ggml_backend_buffer_t dst_buf, void * dst_base,
@@ -134,6 +166,24 @@ public:
 
     // Get current allocated cells across all devices (min across all, or 0 if none)
     uint32_t cells_allocated() const;
+
+    // ---- Staged grow pass-throughs (for layout-aware KV migration by llama_kv_cache) ----
+    // Stage a larger allocation on every device (both old+new buffers stay live). True on success
+    // (or already large enough). Consumer checks has_staged(buft) to see if a stage is pending.
+    bool     stage_grow(uint32_t cells);
+    bool     has_staged(ggml_backend_buffer_type_t buft) const;
+    void *   base_old(ggml_backend_buffer_type_t buft) const;
+    void *   base_new(ggml_backend_buffer_type_t buft) const;
+    ggml_backend_buffer_t buffer_old(ggml_backend_buffer_type_t buft) const;
+    ggml_backend_buffer_t buffer_new(ggml_backend_buffer_type_t buft) const;
+    // Backend-portable per-row copy helper (delegates to the device buffer).
+    bool     copy_range(ggml_backend_buffer_type_t buft,
+                        void * dst_base, const void * src_base, uint64_t n_bytes);
+    // Zero a byte range in a (staged or live) region. CPU: memset; GPU: tensor fill via set.
+    bool     clear_range(ggml_backend_buffer_type_t buft, void * base_addr, uint64_t n_bytes);
+    // Commit/abort all pending stages.
+    bool     stage_commit();
+    void     stage_abort();
 
 private:
     struct device_state {
