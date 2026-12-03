@@ -372,6 +372,16 @@ bool llama_multi_slot_kv_allocator::has_device(ggml_backend_buffer_type_t buft) 
     return devices_.find(buft) != devices_.end();
 }
 
+size_t llama_multi_slot_kv_allocator::total_bytes() const {
+    size_t total = 0;
+    for (const auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer) {
+            total += dev_state.buffer->bytes_allocated();
+        }
+    }
+    return total;
+}
+
 uint32_t llama_multi_slot_kv_allocator::cells_allocated() const {
     uint32_t min_cells = 0xFFFFFFFF; // Start with max to find minimum
     

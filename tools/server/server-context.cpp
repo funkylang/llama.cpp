@@ -1574,13 +1574,14 @@ private:
             ms.enabled = true;
             SRV_INF("%s", "multi-slot mode enabled, initializing allocators...\n");
 
-            // Each slot gets one allocator sized from the context's own KV layout (real
-            // bytes-per-cell per device). The initial capacity equals n_ctx_seq, matching
-            // what the secondary memories created for these slots will need.
-            const uint32_t n_ctx_seq = llama_n_ctx_seq(ctx_tgt);
+            // Each slot gets one allocator whose bytes-per-cell are derived from the
+            // context's own KV layout (real per-device breakdown). Slots start at a small
+            // initial capacity and are meant to grow on demand — pre-reserving full-context
+            // pools per slot would exceed the server's VRAM budget (see concepts/ docs).
+            const uint32_t initial_cells = LLAMA_MULTI_SLOT_INITIAL_CELLS;
 
             for (int i = 0; i < params_base.n_parallel; i++) {
-                void * handle = llama_context_create_kv_allocator(ctx_tgt, n_ctx_seq);
+                void * handle = llama_context_create_kv_allocator(ctx_tgt, initial_cells);
                 if (!handle) {
                     SRV_ERR("multi-slot: failed to create KV allocator for slot %d\n", i);
                     return false;
@@ -1589,8 +1590,8 @@ private:
                 auto alloc = std::unique_ptr<llama_multi_slot_kv_allocator>(
                         static_cast<llama_multi_slot_kv_allocator *>(handle));
 
-                SRV_INF("multi-slot: slot %d allocator initialized (%u cells allocated)\n", 
-                        i, alloc->cells_allocated());
+                SRV_INF("multi-slot: slot %d allocator initialized (%u cells, ~%.0f MiB total)\n",
+                        i, alloc->cells_allocated(), (double)alloc->total_bytes() / (1024.0 * 1024.0));
 
                 ms.allocators.push_back(std::move(alloc));
             }

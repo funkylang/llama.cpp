@@ -7,6 +7,12 @@
 #include <map>
 #include <functional>
 
+// Initial capacity for multi-slot allocators: one allocation multiple.
+// Multi-slot mode is grow-on-demand — slots must not pre-reserve full-context
+// pools at startup (that exceeds the VRAM budget of a running server). The
+// final admission-time sizing design may revisit this value.
+static constexpr uint32_t LLAMA_MULTI_SLOT_INITIAL_CELLS = 8192;
+
 // multi-slot-mode KV buffer (non-VMM variant)
 //
 // Owns a single dynamically-sized device buffer for ONE slot's KV cache.
@@ -166,6 +172,9 @@ public:
 
     // Get current allocated cells across all devices (min across all, or 0 if none)
     uint32_t cells_allocated() const;
+
+    // Total bytes currently allocated across all device regions
+    size_t total_bytes() const;
 
     // ---- Staged grow pass-throughs (for layout-aware KV migration by llama_kv_cache) ----
     // Stage a larger allocation on every device (both old+new buffers stay live). True on success

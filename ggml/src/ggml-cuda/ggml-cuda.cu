@@ -1123,44 +1123,21 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(ggml_backend_cuda_context & ctx,
                                                                                int                         device,
                                                                                [[maybe_unused]] int        stream_no) {
-    // Compile-time diagnostics
-    static bool printed_compile_info = false;
-    if (!printed_compile_info) {
-#ifdef GGML_USE_HIP
-        fprintf(stderr, "[MS-VMM-COMPILE] Backend: HIP\n");
-#else
-        fprintf(stderr, "[MS-VMM-COMPILE] Backend: CUDA/other\n");
-#endif
-#ifdef GGML_USE_VMM
-        fprintf(stderr, "[MS-VMM-COMPILE] GGML_USE_VMM: DEFINED\n");
-#else
-        fprintf(stderr, "[MS-VMM-COMPILE] GGML_USE_VMM: NOT DEFINED (legacy pool only)\n");
-#endif
-        printed_compile_info = true;
-    }
-    
     if (ggml_cuda_pool_debug_enabled()) {
         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_debug(device));
     }
 #if defined(GGML_USE_VMM)
-    // Multi-slot mode takes precedence over standard VMM pool
+    // Multi-slot VMM mode takes precedence over standard VMM pool
     const bool ms_enabled = ggml_cuda_ms_mode_enabled();
     if (ms_enabled) {
-        int n_slots = ggml_cuda_ms_num_slots();
-        size_t max_size = ggml_cuda_ms_max_size_per_slot();
-        fprintf(stderr, "[MS-VMM] new_pool_for_device: ENABLED - device %d, slots=%d, max_size=%.2f GiB, vmm_supported=%d\n",
-                device, n_slots, (double)max_size / (1024.0 * 1024.0 * 1024.0), 
-                ggml_cuda_info().devices[device].vmm);
-        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm_ms(ctx, device, n_slots, max_size));
-    } else {
-        fprintf(stderr, "[MS-VMM] new_pool_for_device: multi-slot disabled - device %d\n", device);
+        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm_ms(
+                ctx, device, ggml_cuda_ms_num_slots(), ggml_cuda_ms_max_size_per_slot()));
     }
-    
+
     if (ggml_cuda_info().devices[device].vmm) {
         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
     }
 #endif // defined(GGML_USE_VMM)
-    fprintf(stderr, "[MS-VMM] new_pool_for_device: using LEGACY pool - device %d (VMM not supported or disabled)\n", device);
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
 }
 
