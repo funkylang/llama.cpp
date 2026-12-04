@@ -4493,6 +4493,28 @@ private:
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
 
+                        // Multi-slot mode: pre-allocate enough KV capacity for prompt + 4K generation headroom
+                        if (ms.enabled && ms.sched_current >= 0 && ms.sched_current < (int32_t)ms.slot_memories.size()) {
+                            const uint32_t n_prompt = slot.task->n_tokens();
+                            const uint32_t n_headroom = 4096;
+                            const uint32_t n_alloc_mult = LLAMA_MULTI_SLOT_INITIAL_CELLS; // 8192
+
+                            // Round up (prompt + headroom) to next multiple of alloc_mult
+                            const uint32_t n_raw = n_prompt + n_headroom;
+                            const uint32_t n_required = ((n_raw + n_alloc_mult - 1) / n_alloc_mult) * n_alloc_mult;
+
+                            llama_memory_t slot_mem = ms.slot_memories[ms.sched_current];
+                            if (slot_mem) {
+                                bool ok = llama_memory_ensure_kv_capacity(slot_mem, n_required);
+                                SLT_INF(slot, "multi-slot: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
+                                        n_required, n_prompt);
+
+                                if (!ok) {
+                                    SLT_WRN(slot, "multi-slot: failed to pre-allocate KV capacity of %u cells\n", n_required);
+                                }
+                            }
+                        }
+
                         // RECHECK for shared prefix at prefill start (2026-11-28): scan other
                         // live slots' checkpoints now that sequential prefill has given them a chance
                         // to save their state. This catches the case where both tasks were planned

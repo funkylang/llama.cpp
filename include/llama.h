@@ -620,6 +620,13 @@ extern "C" {
     LLAMA_API void               llama_memory_free(llama_memory_t mem);
 
     // Multi-slot KV cache management
+    // Ensure the memory has at least n_cells allocated for its KV cache. Grows in fixed 8K
+    // cell chunks if needed (allocation multiple). For multi-slot external allocator memories,
+    // this pre-allocates VRAM so a large prompt doesn't trigger on-demand growth mid-stream.
+    // Returns true if the memory has enough capacity (already or after growing), false if growth failed.
+    LLAMA_API bool               llama_memory_ensure_kv_capacity(llama_memory_t mem, uint32_t n_cells);
+
+    // Multi-slot KV cache management
     // Create an initialized external KV allocator sized to exactly fit this context's KV
     // cache: the real bytes-per-cell for each participating device is read from the context's
     // own memory layout (not a heuristic), and each device starts with `initial_cells` of

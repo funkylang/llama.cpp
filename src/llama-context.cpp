@@ -2703,13 +2703,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
 
-                    // fork multi-slot: a per-slot pool starts at one allocation multiple and
-                    // grows on demand. When a batch no longer fits, grow the active memory's KV
-                    // pool (geometric, capped at the context's own depth), then rebind the
-                    // scheduler/graphs against the new tensor shapes and retry.
+                    // fork multi-slot: grow the KV cache in fixed 8K cell chunks when a batch no longer fits.
+                    // (Agreed strategy: allocate prompt_size + 4K at admission, then +8192 cells per growth.)
                     const uint32_t have = memory->get_kv_allocated_cells();
                     if (have > 0) {
-                        const uint32_t want = std::min(have * 2 + 1, (uint32_t) cparams.n_ctx_seq);
+                        const uint32_t want = std::min(have + LLAMA_MULTI_SLOT_INITIAL_CELLS, (uint32_t) cparams.n_ctx_seq);
 
                         if (want > have && memory->kv_grow_if_needed(want)) {
                             LLAMA_LOG_WARN("%s: grew KV %u -> %u cells, retrying batch of %d tokens\n",
@@ -5236,6 +5234,17 @@ void llama_memory_free(llama_memory_t mem) {
     //   - external buffers  -> left alone; the allocator (and server) owns their lifetime
     //   - kv_alloc pointer  -> not owned by the memory; never deleted here
     delete mem;
+}
+
+bool llama_memory_ensure_kv_capacity(llama_memory_t mem, uint32_t n_cells) {
+    if (!mem) {
+        return false;
+    }
+
+    auto * mem_i = static_cast<llama_memory_i *>(mem);
+
+    // Delegate to kv_grow_if_needed which handles the allocation logic for external allocators.
+    return mem_i->kv_grow_if_needed(n_cells);
 }
 
 void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t initial_cells) {
