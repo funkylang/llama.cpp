@@ -3468,6 +3468,13 @@ ggml_cgraph * llama_context::graph_reserve(
     }
     gf_res_prev_active = nullptr;
 
+    // [FORK-DEBUG] startup crash investigation: identify which reserve call builds the
+    // graph that crashes ([10240,1,1] with 0-elem input); print for every reserve
+    LLAMA_LOG_INFO(
+        "[FORK-DEBUG] graph_reserve: ctx=%p n_tokens=%u n_seqs=%u n_outputs=%u split_only=%d ctx_type=%d gtype=%d\n",
+        (void *) this, n_tokens, n_seqs, n_outputs, (int) split_only,
+        (int) cparams.ctx_type, (int) ctx_type_to_graph_type(cparams.ctx_type));
+
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
     const auto save_n_outputs = this->n_outputs;
