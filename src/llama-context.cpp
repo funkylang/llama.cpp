@@ -1092,15 +1092,18 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
 
     auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(external_allocator);
 
-    // Size this memory's KV cache to the external allocator's actual cell capacity instead of
-    // the context's full n_ctx_seq: each secondary memory belongs to a single slot (one
-    // sequence), and its physical pool is governed by the allocator (growable via resize_kv).
-    // attn_kv_size derives from cparams.n_ctx_seq, so set it to the allocator's cells; with
-    // n_seq_max = 1 the KV bytes needed on each device are exactly
-    // cells_allocated() * bytes_per_cell, which fits that device's allocated region.
-    llama_cparams cp = cparams;
-    cp.n_ctx_seq = alloc->cells_allocated();
-    cp.n_seq_max = 1;
+    // Dimensional identity with this context's own memory is mandatory: sched_reserve()
+    // always builds graphs for cparams.n_seq_max sequences (read from the CONTEXT, not the
+    // active memory), so a secondary memory must present KV tensors with that same sequence
+    // dimension or the flash-attention mask/shape asserts fail. Only the KV DEPTH may shrink:
+    // set n_ctx_seq so the total cell count (n_seq_max x n_ctx_seq in non-unified layouts,
+    // n_ctx_seq otherwise — the same accounting kv_alloc_configs() uses for bytes-per-cell)
+    // fits the allocator's current capacity; resize_kv grows it on demand.
+    llama_cparams cp = cparams;   // inherits n_seq_max from this context — do not change it
+
+    const uint64_t cells    = alloc->cells_allocated();
+    const uint64_t seq_span = cparams.kv_unified ? 1 : uint64_t(cparams.n_seq_max);
+    cp.n_ctx_seq            = (int32_t) std::max<uint64_t>(1, cells / seq_span);
 
     // same KV configuration as this context's own memory, backed by the external allocator.
     // n_kv_cache is 0: the physical pool size is governed by the allocator (its initial/grown

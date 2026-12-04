@@ -1479,6 +1479,10 @@ int32_t llama_batch_ext_add_token(llama_batch_ext * batch, llama_seq_id seq_id, 
     return idx;
 }
 
+void llama_batch_ext_set_mem(llama_batch_ext * batch, llama_memory_t mem) {
+    batch->mem = mem;
+}
+
 int32_t llama_batch_ext_add_embd(llama_batch_ext * batch, llama_seq_id seq_id, llama_embd embd) {
     int32_t idx = batch->add_token(seq_id);
     if (idx < 0) {

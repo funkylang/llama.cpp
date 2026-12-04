@@ -3845,6 +3845,37 @@ private:
             }
         }
 
+        // Multi-slot sequential scheduler: lock onto one slot at a time and keep it while it
+        // has live work; otherwise take the next eligible slot (lowest id). A slot drops out
+        // as soon as its generation stops for any reason (EOS, stop condition, release on
+        // connection close) — those paths clear has_next_token / set the state to IDLE.
+        if (ms.enabled) {
+            const auto has_live_work = [](const server_slot & s) {
+                return (s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT) ||
+                       (s.state == SLOT_STATE_GENERATING && s.has_next_token);
+            };
+
+            if (!(ms.sched_current >= 0 && ms.sched_current < (int32_t) slots.size() && has_live_work(slots[ms.sched_current]))) {
+                ms.sched_current = -1;
+                for (auto & slot : slots) {
+                    if (has_live_work(slot)) {
+                        ms.sched_current = slot.id;
+                        break;
+                    }
+                }
+            }
+
+            // TTS and realtime conversations drive their own decode loops and cannot be served
+            // through the per-slot memory switch — reject them in multi-slot mode.
+            for (auto & slot : slots) {
+                if (slot.is_processing() && (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME)) {
+                    SLT_ERR(slot, "%s", "rejected: TTS/realtime is not supported in multi-slot mode\n");
+                    send_error(slot, "TTS/realtime not supported in multi-slot mode", ERROR_TYPE_SERVER);
+                    slot.release();
+                }
+            }
+        }
+
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
@@ -3871,6 +3902,23 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             }
+        }
+
+        // Switch the context's active memory to the focused slot BEFORE pre_decode: the batch
+        // build runs prompt-cache and position queries (llama_get_memory) that must see the
+        // focused slot's KV, not the previous round's. Only on change — consecutive rounds on
+        // the same slot keep it.
+        if (ms.enabled && ms.sched_current >= 0 && ms.sched_current != ms.active_slot) {
+            llama_context_set_active_memory(ctx_tgt, ms.slot_memories[ms.sched_current]);
+
+            // The server batch captured the context's memory pointer at construction time and
+            // decode() reads THAT (for position inference), not the context member — re-point it
+            // to the newly active memory. (set_active_memory also destroys the previous
+            // non-external memory, so the stale pointer would otherwise dangle.)
+            llama_batch_ext_set_mem(batch.view.batch.get(), llama_get_memory(ctx_tgt));
+
+            SRV_INF("multi-slot: active memory switched to slot %d\n", ms.sched_current);
+            ms.active_slot = ms.sched_current;
         }
 
         try {
@@ -4184,6 +4232,11 @@ private:
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
+            // in multi-slot mode only the focused slot is processed this round
+            if (ms.enabled && slot.id != ms.sched_current) {
+                return;
+            }
+
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
@@ -4319,6 +4372,10 @@ private:
         server_slot * big_prefill = nullptr;
 
         // check if sticky_prefill is still active
+        // (in multi-slot mode only the focused slot may claim a dedicated prefill round)
+        if (sticky_prefill && ms.enabled && sticky_prefill->id != ms.sched_current) {
+            sticky_prefill = nullptr;
+        }
         if (sticky_prefill) {
             const auto & s = *sticky_prefill;
             // continue with the same slot if it's still in prefill state and has tokens to process
@@ -4333,6 +4390,10 @@ private:
 
         if (!big_prefill) {
             iterate(slots, [&](server_slot & slot) {
+                if (ms.enabled && slot.id != ms.sched_current) {
+                    return;
+                }
+
                 if (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT) {
                     return;
                 }
@@ -4371,6 +4432,9 @@ private:
         // update the batch with the sampled/drafted tokens; skipped on big-prefill rounds (decode stalls one round)
         if (!big_prefill) {
             iterate(generating, [&](server_slot & slot) {
+                if (ms.enabled && slot.id != ms.sched_current) {
+                    return;
+                }
                 slot.handle_last_sampled_token(batch);
             });
         }
@@ -4385,6 +4449,11 @@ private:
             iterate(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
+                }
+
+                // in multi-slot mode only the focused slot contributes tokens to this round
+                if (ms.enabled && slot.id != ms.sched_current) {
+                    return;
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -5301,6 +5370,12 @@ private:
         // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
         // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
         iterate(slots, [&](server_slot & slot) {
+            // in multi-slot mode only the focused slot has tokens in this round's batch;
+            // stale indices from other slots must not be checked against this view
+            if (ms.enabled && slot.id != ms.sched_current) {
+                return;
+            }
+
             for (auto & i : slot.spec_i_batch) {
                 if (!is_inside_view(i)) {
                     throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
@@ -5314,6 +5389,11 @@ private:
         };
 
         iterate(slots, [&](server_slot & slot) {
+            // in multi-slot mode only the focused slot was decoded this round; skip all others
+            if (ms.enabled && slot.id != ms.sched_current) {
+                return;
+            }
+
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {
