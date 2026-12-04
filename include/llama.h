@@ -449,6 +449,15 @@ extern "C" {
         // 0 = derived from the context params as usual. Callers must initialize via
         // llama_context_default_params() (or zero-init); the library's initializer keeps it at 0.
         uint32_t n_kv_cache;
+
+        // fork extension (appended to the end only): multi-slot KV mode flag.
+        // Set by common code when --kv-cache multi-slot (or multi-slot-vmm) is requested:
+        // per-slot KV lives in external allocators whose memories are swapped in via
+        // llama_context_set_active_memory(). The context skips resolve_fused_ops()'s
+        // probe graphs because they assume a stable single memory configuration; on the
+        // hybrid/SSM+MTP models the probes' graph_reserve(n_seqs=1) builds a graph with
+        // zero token rows and trips ggml reshape asserts at context init (2026-12-04).
+        bool kv_cache_multi_slot;
     };
 
     struct llama_model_tensor_override {

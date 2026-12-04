@@ -3781,40 +3781,6 @@ struct ggml_tensor * ggml_reshape_3d(
         int64_t               ne0,
         int64_t               ne1,
         int64_t               ne2) {
-    if (ggml_nelements(a) != ne0*ne1*ne2) {
-        GGML_LOG_ERROR("ggml_reshape_3d: tensor '%s' has %lld elements but expected %lld (ne0=%lld, ne1=%lld, ne2=%lld)\n",
-                a->name, (long long)ggml_nelements(a), (long long)(ne0*ne1*ne2), 
-                (long long)ne0, (long long)ne1, (long long)ne2);
-        // [FORK-DEBUG] startup crash investigation: source descriptor + call chain
-        GGML_LOG_ERROR("ggml_reshape_3d: a: ndims=%d ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] op=%d name='%s'\n",
-                ggml_n_dims(a),
-                (long long)a->ne[0], (long long)a->ne[1], (long long)a->ne[2], (long long)a->ne[3],
-                a->nb[0], a->nb[1], a->nb[2], a->nb[3],
-                (int)a->op, a->name);
-        // dump ALL sources of the failing tensor (mul_mat has 2: weight + input) —
-        // loop over max src slots, not n_dims
-        for (int i = 0; i < GGML_MAX_SRC; ++i) {
-            if (a->src[i] != NULL) {
-                const struct ggml_tensor * s = a->src[i];
-                GGML_LOG_ERROR("ggml_reshape_3d: src[%d]: ne=[%lld,%lld,%lld,%lld] op=%d name='%s' buffer=%p\n",
-                        i,
-                        (long long)s->ne[0], (long long)s->ne[1], (long long)s->ne[2], (long long)s->ne[3],
-                        (int)s->op, s->name, (void *)s->buffer);
-                // walk one level deeper on each src to catch views/gets
-                for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                    if (s->src[j] != NULL) {
-                        const struct ggml_tensor * s2 = s->src[j];
-                        GGML_LOG_ERROR("ggml_reshape_3d:   src[%d].src[%d]: ne=[%lld,%lld,%lld,%lld] op=%d name='%s'\n",
-                                i, j,
-                                (long long)s2->ne[0], (long long)s2->ne[1], (long long)s2->ne[2], (long long)s2->ne[3],
-                                (int)s2->op, s2->name);
-                    }
-                }
-            }
-        }
-        GGML_LOG_ERROR("ggml_reshape_3d: backtrace:\n");
-        ggml_print_backtrace_symbols();
-    }
     GGML_ASSERT(ggml_is_contiguous(a));
     GGML_ASSERT(ggml_nelements(a) == ne0*ne1*ne2);
 

@@ -645,6 +645,23 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        // [fork] multi-slot KV mode: skip resolve_fused_ops()'s probe graphs.
+        // The probes (FA / fused-kv-rows / DSV4-HC / top-k-mask) exist to detect
+        // device mismatches against one stable memory configuration; in multi-slot
+        // mode the per-slot memories live in external allocators and are swapped in
+        // at runtime via set_active_memory(), so their answers do not apply.
+        // Beyond that, on hybrid SSM+MTP models the probes' graph_reserve() pass
+        // builds a graph with zero token rows (resolve_fused_ops runs with the
+        // external-buffer n_seqs=1 sizing), which trips ggml reshape asserts at
+        // context init and aborts startup (rocky2, 2026-12-04). flash_attn itself
+        // stays governed by the caller's setting; only the probing is skipped.
+        if (params.kv_cache_multi_slot) {
+            cparams.auto_fa   = false;
+            cparams.auto_fkvr = false;
+            cparams.auto_fhc  = false;
+            cparams.auto_ftkm = false;
+        }
+
         sched_reserve();
 
         llama_ctx_dbg_vram("after sched_reserve");
@@ -2806,14 +2823,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        // [FORK-DEBUG] startup crash investigation (2026-12-04): identify which context/
-        // memory/ubatch combination builds the crashing graph
-        LLAMA_LOG_INFO(
-            "[FORK-DEBUG] process_ubatch: ctx=%p mem=%p kv_ext_cells=%u ctx_type=%d "
-            "ubatch: n_tokens=%d n_seqs=%d seq_tok=%d\n",
-            (void *) this, (void *) memory.get(), memory->get_kv_allocated_cells(),
-            (int) cparams.ctx_type, ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seq_tokens);
-
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
@@ -3467,13 +3476,6 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
-
-    // [FORK-DEBUG] startup crash investigation: identify which reserve call builds the
-    // graph that crashes ([10240,1,1] with 0-elem input); print for every reserve
-    LLAMA_LOG_INFO(
-        "[FORK-DEBUG] graph_reserve: ctx=%p n_tokens=%u n_seqs=%u n_outputs=%u split_only=%d ctx_type=%d gtype=%d\n",
-        (void *) this, n_tokens, n_seqs, n_outputs, (int) split_only,
-        (int) cparams.ctx_type, (int) ctx_type_to_graph_type(cparams.ctx_type));
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4902,6 +4904,7 @@ llama_context_params llama_context_default_params() {
         /*.n_samplers                  =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.n_kv_cache                  =*/ 0,
+        /*.kv_cache_multi_slot         =*/ false,
     };
 
     return result;
