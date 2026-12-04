@@ -263,6 +263,25 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
     }
 
     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    // [FORK-DEBUG] startup crash investigation (2026-12-04): dump state when the matmul
+    // came back empty — this is the reshape that aborts on rocky2 ([10240,1,1], 0 elems)
+    if (qkv_mixed->ne[1] != n_seq_tokens || qkv_mixed->ne[0] * n_seq_tokens * n_seqs != ggml_nelements(qkv_mixed)) {
+        LLAMA_LOG_ERROR("[FORK-DEBUG] qwen35 build_qkvz MISMATCH at il=%d:\n", il);
+        LLAMA_LOG_ERROR("[FORK-DEBUG]   input : ne=[%lld,%lld,%lld,%lld] op=%d name='%s'\n",
+                (long long)input->ne[0], (long long)input->ne[1], (long long)input->ne[2], (long long)input->ne[3],
+                (int)input->op, input->name);
+        LLAMA_LOG_ERROR("[FORK-DEBUG]   wqkv  : ne=[%lld,%lld] name='%s' buffer=%p\n",
+                (long long)model.layers[il].wqkv->ne[0], (long long)model.layers[il].wqkv->ne[1],
+                model.layers[il].wqkv->name, (void *)model.layers[il].wqkv->buffer);
+        LLAMA_LOG_ERROR("[FORK-DEBUG]   qkv_mixed: ne=[%lld,%lld,%lld,%lld] n_elems=%lld op=%d src='%s'\n",
+                (long long)qkv_mixed->ne[0], (long long)qkv_mixed->ne[1], (long long)qkv_mixed->ne[2], (long long)qkv_mixed->ne[3],
+                (long long)ggml_nelements(qkv_mixed), (int)qkv_mixed->op,
+                qkv_mixed->src[0] ? qkv_mixed->src[0]->name : "(null)");
+        LLAMA_LOG_ERROR("[FORK-DEBUG]   ubatch: n_tokens=%lld n_seqs=%lld n_seq_tokens=%lld\n",
+                (long long)ubatch.n_tokens, (long long)n_seqs, (long long)n_seq_tokens);
+        LLAMA_LOG_ERROR("[FORK-DEBUG]   reshape target: [%lld,%lld,%lld]\n",
+                (long long)qkv_mixed->ne[0], (long long)n_seq_tokens, (long long)n_seqs);
+    }
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 

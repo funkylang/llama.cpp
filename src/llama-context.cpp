@@ -2806,6 +2806,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // [FORK-DEBUG] startup crash investigation (2026-12-04): identify which context/
+        // memory/ubatch combination builds the crashing graph
+        LLAMA_LOG_INFO(
+            "[FORK-DEBUG] process_ubatch: ctx=%p mem=%p kv_ext_cells=%u ctx_type=%d "
+            "ubatch: n_tokens=%d n_seqs=%d seq_tok=%d\n",
+            (void *) this, (void *) memory.get(), memory->get_kv_allocated_cells(),
+            (int) cparams.ctx_type, ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seq_tokens);
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {

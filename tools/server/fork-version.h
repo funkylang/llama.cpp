@@ -4,4 +4,4 @@
 // updated on every fork commit with the ACTUAL current time at update (strict ordering);
 // printed as the first startup message of llama-server so the running build can be identified
 
-static const char * FORK_VERSION = "2026-12-04 20:42:34 Debug tensor dimension mismatch";
+static const char * FORK_VERSION = "2026-12-04 21:29:25 Debug: add backtrace + tensor dump for reshape crash";
