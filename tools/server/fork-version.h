@@ -4,4 +4,4 @@
 // updated on every fork commit with the ACTUAL current time at update (strict ordering);
 // printed as the first startup message of llama-server so the running build can be identified
 
-static const char * FORK_VERSION = "2026-12-04 11:44:09 Multi-slot: grow KV pool on demand when a batch no longer fits";
+static const char * FORK_VERSION = "2026-12-04 12:03:41 Multi-slot: sync v_cells tracker on KV grow (fixes get_size staleness after resize)";

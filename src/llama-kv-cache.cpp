@@ -1396,6 +1396,13 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     }
 
     allocated_cells_ = new_kv;
+
+    // Keep the logical cell tracker in sync so get_size() (used by cpy_k/get_k/get_v for
+    // strides and bounds) reflects the grown kv_size instead of returning a stale value.
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        v_cells[s].resize(new_kv);
+    }
+
     LLAMA_LOG_INFO("%s: grown KV cache %u -> %u cells (migrated %u used)\n",
                    __func__, old_kv, new_kv, used_count);
     return true;
