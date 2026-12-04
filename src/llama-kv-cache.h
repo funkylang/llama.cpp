@@ -224,6 +224,23 @@ public:
     // Get current allocated capacity in cells (tokens) - same as get_size() but more explicit for dynamic resizing
     uint32_t get_allocated_cells() const;
 
+    // fork multi-slot: attempt growth if the cache is externally backed and needs more capacity
+    bool kv_grow_if_needed(uint32_t n_cells) override {
+        if (!uses_external_buffers()) {
+            return false;
+        }
+        if (n_cells <= get_allocated_cells()) {
+            return true;  // already large enough
+        }
+
+        // resize_kv() logs the actual grow on success.
+        return resize_kv(n_cells);
+    }
+
+    uint32_t get_kv_allocated_cells() const override {
+        return uses_external_buffers() ? get_allocated_cells() : 0;
+    }
+
     // Get bytes used per cell (sum of K+V for this cache, all layers included)
     size_t get_bytes_per_cell() const;
 

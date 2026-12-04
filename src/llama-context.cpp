@@ -2703,6 +2703,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
 
+                    // fork multi-slot: a per-slot pool starts at one allocation multiple and
+                    // grows on demand. When a batch no longer fits, grow the active memory's KV
+                    // pool (geometric, capped at the context's own depth), then rebind the
+                    // scheduler/graphs against the new tensor shapes and retry.
+                    const uint32_t have = memory->get_kv_allocated_cells();
+                    if (have > 0) {
+                        const uint32_t want = std::min(have * 2 + 1, (uint32_t) cparams.n_ctx_seq);
+
+                        if (want > have && memory->kv_grow_if_needed(want)) {
+                            LLAMA_LOG_INFO("%s: grew KV %u -> %u cells, retrying batch of %d tokens\n",
+                                    __func__, have, want, balloc->get_n_tokens());
+
+                            sched_need_reserve = true;
+                            sched_reserve();
+
+                            continue;
+                        }
+                    }
+
                     LLAMA_LOG_WARN("%s: failed to find a memory slot for batch of size %d\n", __func__, balloc->get_n_tokens());
 
                     return 1;

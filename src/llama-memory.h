@@ -180,6 +180,17 @@ struct llama_memory_i {
     // components (recurrent state, ...) must not count toward it, since they never use it.
     virtual std::map<ggml_backend_buffer_type_t, size_t> kv_breakdown() const { return memory_breakdown(); }
 
+    // fork multi-slot: attempt to grow this memory's externally-allocated KV pool so it can
+    // hold at least n_cells. Used by the decode path when a batch no longer fits (a multi-slot
+    // slot's pool is small at startup and grows on demand). Returns true only if an actual
+    // resize happened; false when growth is not applicable (no external allocator) or was
+    // neither needed nor possible.
+    virtual bool kv_grow_if_needed(uint32_t n_cells) { (void)n_cells; return false; }
+
+    // fork multi-slot: current KV pool capacity in cells (tokens). Returns 0 for memories
+    // that do not track dynamic cell allocation.
+    virtual uint32_t get_kv_allocated_cells() const { return 0; }
+
     //
     // state write/read
     //

@@ -1304,7 +1304,9 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 
     // Stage a larger physical allocation on every device. KV rows are placed layer-major so their
     // byte offsets shift when kv_size grows; ggml_tallocr_alloc recomputes them correctly here.
-    if (!kv_alloc_->stage_grow(new_kv)) {
+    // The tensors span new_kv cells per stream-slice (ne[1]=kv_size, ne[2]=n_stream), so the
+    // physical pool must hold new_kv * n_stream cells, not just new_kv (n_stream==1 for unified).
+    if (!kv_alloc_->stage_grow(new_kv * n_stream)) {
         LLAMA_LOG_ERROR("%s: resize_kv() failed to stage larger KV buffer\n", __func__);
         return false;
     }
