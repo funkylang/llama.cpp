@@ -1336,6 +1336,7 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         // Reshape each storage tensor to the new kv_size.
         for (ggml_tensor * t : storages) {
             t->ne[1] = (int64_t)new_kv;
+            t->nb[1] = (size_t)t->ne[0] * t->nb[0];  // stride for next kv position
             t->nb[2] = (size_t)t->ne[0] * new_kv * t->nb[0];  // stream stride (n_stream==1: unused)
         }
 
@@ -1389,6 +1390,9 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 
             // The view tracks its source's data pointer plus a fixed offset.
             t->ne[1] = t->view_src->ne[1];  // match the grown cells dim
+            for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+                t->nb[i] = t->view_src->nb[i];  // copy strides from source
+            }
             t->data  = static_cast<char *>(t->view_src->data) + t->view_offs;
         }
     }
