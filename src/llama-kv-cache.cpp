@@ -1403,7 +1403,7 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         v_cells[s].resize(new_kv);
     }
 
-    LLAMA_LOG_INFO("%s: grown KV cache %u -> %u cells (migrated %u used)\n",
+    LLAMA_LOG_WARN("%s: grown KV cache %u -> %u cells (migrated %u used)\n",
                    __func__, old_kv, new_kv, used_count);
     return true;
 }
