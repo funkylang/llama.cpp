@@ -3781,6 +3781,11 @@ struct ggml_tensor * ggml_reshape_3d(
         int64_t               ne0,
         int64_t               ne1,
         int64_t               ne2) {
+    if (ggml_nelements(a) != ne0*ne1*ne2) {
+        GGML_LOG_ERROR("ggml_reshape_3d: tensor '%s' has %lld elements but expected %lld (ne0=%lld, ne1=%lld, ne2=%lld)\n",
+                a->name, (long long)ggml_nelements(a), (long long)(ne0*ne1*ne2), 
+                (long long)ne0, (long long)ne1, (long long)ne2);
+    }
     GGML_ASSERT(ggml_is_contiguous(a));
     GGML_ASSERT(ggml_nelements(a) == ne0*ne1*ne2);
 
