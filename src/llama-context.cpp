@@ -829,7 +829,14 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    const uint32_t n_seqs = cparams.n_seq_max;
+    // In multi-slot mode with secondary memories (using external buffers), each memory has
+    // n_stream=1. We build graphs for 1 sequence at a time, switching the active memory per slot.
+    // Otherwise use the context's max sequence count.
+    uint32_t n_seqs = cparams.n_seq_max;
+    if (memory && static_cast<llama_kv_cache *>(memory.get())->uses_external_buffers()) {
+        n_seqs = 1;
+    }
+
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
@@ -1092,18 +1099,13 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
 
     auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(external_allocator);
 
-    // Dimensional identity with this context's own memory is mandatory: sched_reserve()
-    // always builds graphs for cparams.n_seq_max sequences (read from the CONTEXT, not the
-    // active memory), so a secondary memory must present KV tensors with that same sequence
-    // dimension or the flash-attention mask/shape asserts fail. Only the KV DEPTH may shrink:
-    // set n_ctx_seq so the total cell count (n_seq_max x n_ctx_seq in non-unified layouts,
-    // n_ctx_seq otherwise — the same accounting kv_alloc_configs() uses for bytes-per-cell)
-    // fits the allocator's current capacity; resize_kv grows it on demand.
-    llama_cparams cp = cparams;   // inherits n_seq_max from this context — do not change it
+    // Each secondary memory represents ONE slot/stream with its own independent buffer.
+    // Set n_seq_max = 1 so n_stream = 1 (single-stream tensors, no sharing).
+    llama_cparams cp = cparams;
+    cp.n_seq_max     = 1;
 
-    const uint64_t cells    = alloc->cells_allocated();
-    const uint64_t seq_span = cparams.kv_unified ? 1 : uint64_t(cparams.n_seq_max);
-    cp.n_ctx_seq            = (int32_t) std::max<uint64_t>(1, cells / seq_span);
+    const uint64_t cells = alloc->cells_allocated();
+    cp.n_ctx_seq        = (int32_t) std::max<uint64_t>(1, cells);
 
     // same KV configuration as this context's own memory, backed by the external allocator.
     // n_kv_cache is 0: the physical pool size is governed by the allocator (its initial/grown
