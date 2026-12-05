@@ -1353,17 +1353,21 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             }
         }
 
-        // Migrate live data and zero the added tail cells for each row.
+        // Migrate the ENTIRE old allocation for each row and zero the added tail.
+        // We copy all old_kv cells across every stream - NOT just the "live" ones.
+        // Physical cell indices can diverge from token positions (ring reuse), so keying
+        // on seq_pos_max could drop live rows; copying the whole region is exact.
         for (size_t i = 0; i < storages.size(); ++i) {
             ggml_tensor * const t   = storages[i];
-            const size_t nb1        = t->nb[1];   // per-cell byte stride (constant across the grow)
-            const size_t bytes_used = used_count * nb1;
+            const size_t nb1        = t->nb[1];                          // per-cell byte stride (constant across the grow)
+            const size_t bytes_new  = (size_t)new_kv * n_stream * nb1;   // whole new region, all streams
+            const size_t bytes_old  = (size_t)old_kv * n_stream * nb1;   // whole old region, all streams
 
-            if (!kv_alloc_->clear_range(buft, t->data, (size_t)new_kv * nb1)) {
+            if (!kv_alloc_->clear_range(buft, t->data, bytes_new)) {
                 LLAMA_LOG_ERROR("%s: resize_kv() clear failed for a KV row\n", __func__);
                 all_ok = false;
             }
-            if (bytes_used > 0 && !kv_alloc_->copy_range(buft, t->data, old_data_ptrs[i], bytes_used)) {
+            if (bytes_old > 0 && !kv_alloc_->copy_range(buft, t->data, old_data_ptrs[i], bytes_old)) {
                 LLAMA_LOG_ERROR("%s: resize_kv() copy failed for a KV row\n", __func__);
                 all_ok = false;
             }
