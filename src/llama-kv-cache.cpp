@@ -1302,6 +1302,10 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     }
     used_count = std::min(used_count, old_kv);
 
+    // [RESIZE-DEBUG] Log initial state for tracking corruption
+    LLAMA_LOG_ERROR("[RESIZE-DEBUG] resize_kv: OLD=%u NEW=%u used=%u stream_max=%zu\n",
+                    old_kv, new_kv, used_count, n_stream);
+
     // Stage a larger physical allocation on every device. KV rows are placed layer-major so their
     // byte offsets shift when kv_size grows; ggml_tallocr_alloc recomputes them correctly here.
     // The tensors span new_kv cells per stream-slice (ne[1]=kv_size, ne[2]=n_stream), so the
@@ -1332,6 +1336,12 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
                 old_data_ptrs.push_back(static_cast<char *>(t->data));
             }
         }
+
+        // [RESIZE-DEBUG] Log old buffer addresses before migration
+        LLAMA_LOG_ERROR("[RESIZE-DEBUG] Captured %zu storage tensors, first=%p last=%p\n",
+                        storages.size(), 
+                        storages.empty() ? nullptr : storages.front()->data,
+                        storages.empty() ? nullptr : storages.back()->data);
 
         // Reshape each storage tensor to the new kv_size.
         for (ggml_tensor * t : storages) {
@@ -1373,6 +1383,29 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             }
         }
 
+        // [RESIZE-DEBUG] Verify migration - compare first 16 bytes of first tensor
+        if (!storages.empty()) {
+            ggml_tensor * t_first = storages.front();
+            const uint8_t * src_bytes = reinterpret_cast<const uint8_t *>(old_data_ptrs[0]);
+            const uint8_t * dst_bytes = reinterpret_cast<const uint8_t *>(t_first->data);
+            
+            LLAMA_LOG_ERROR("[RESIZE-DEBUG] Migration verification (first 16 bytes):\n");
+            LLAMA_LOG_ERROR("[RESIZE-DEBUG]   OLD src: %p [%02x %02x %02x %02x %02x %02x %02x %02x ...]\n",
+                           (void *)src_bytes,
+                           src_bytes[0], src_bytes[1], src_bytes[2], src_bytes[3],
+                           src_bytes[4], src_bytes[5], src_bytes[6], src_bytes[7]);
+            LLAMA_LOG_ERROR("[RESIZE-DEBUG]   NEW dst: %p [%02x %02x %02x %02x %02x %02x %02x %02x ...]\n",
+                           (void *)dst_bytes,
+                           dst_bytes[0], dst_bytes[1], dst_bytes[2], dst_bytes[3],
+                           dst_bytes[4], dst_bytes[5], dst_bytes[6], dst_bytes[7]);
+            
+            // Check if they match
+            bool match = (memcmp(src_bytes, dst_bytes, 8) == 0);
+            LLAMA_LOG_ERROR("[RESIZE-DEBUG]   Migration %s (first 8 bytes %s)\n",
+                           match ? "OK" : "MISMATCHED",
+                           match ? "match" : "DO NOT MATCH");
+        }
+
         // Update stream views so their data pointers follow the moved storage tensors.
         for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
              t = ggml_get_next_tensor(ctx.get(), t)) {
@@ -1397,6 +1430,17 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         LLAMA_LOG_ERROR("%s: resize_kv() failed to commit staged grow\n", __func__);
         kv_alloc_->stage_abort();
         return false;
+    }
+
+    // [RESIZE-DEBUG] Log final buffer addresses after commit (first tensor only)
+    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
+        ggml_tensor * first_tensor = ggml_get_first_tensor(ctx.get());
+        
+        if (first_tensor && first_tensor->view_src == nullptr && ggml_nelements(first_tensor) > 0) {
+            LLAMA_LOG_ERROR("[RESIZE-DEBUG] After commit: tensor='%s', data_ptr=%p\n",
+                           first_tensor->name, (void *)first_tensor->data);
+        }
+        break; // Only log for the first context
     }
 
     allocated_cells_ = new_kv;
