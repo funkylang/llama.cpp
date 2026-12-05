@@ -1492,6 +1492,15 @@ bool llama_kv_cache::pure_move_kv() {
         return false;
     }
 
+    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
+        if (kv_alloc_->buffer_new(buft)) {
+            LLAMA_LOG_ERROR("[KV-MALLOC] device=%s: base=%p size=%llu bytes\n",
+                            ggml_backend_buft_name(buft),
+                            kv_alloc_->base_new(buft),
+                            (unsigned long long)kv_alloc_->bytes_allocated(buft));
+        }
+    }
+
     bool all_ok = true;
 
     for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
@@ -1559,36 +1568,36 @@ bool llama_kv_cache::pure_move_kv() {
         return false;
     }
 
-    // Commit keeping the OLD regions alive (canary). All tensor data pointers already point
-    // into the new buffers, so the old regions are no longer referenced by any live path -
-    // zero them NOW: if output stays correct while they hold zeros, every pointer has
-    // verifiably moved.
+    // Commit keeping the OLD regions briefly alive so the move can be logged, then free
+    // them: every tensor data pointer already points into the new buffers.
     if (!kv_alloc_->stage_commit_retain()) {
         LLAMA_LOG_ERROR("%s: kv_pure_move() failed to commit staged move\n", __func__);
         kv_alloc_->stage_abort();
         return false;
     }
 
-    if (!kv_alloc_->clear_retained_regions()) {
-        LLAMA_LOG_ERROR("%s: kv_pure_move() failed to zero the retained old KV regions\n", __func__);
-    }
-
     for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
         const ggml_tensor * first = ggml_get_first_tensor(ctx.get());
         if (first && first->view_src == nullptr && ggml_nelements(first) > 0) {
-            LLAMA_LOG_ERROR("[KV-MOVE] device=%s: old base=%p (retained %llu bytes, zeroed as canary), new base=%p, tensor '%s' now at %p\n",
+            LLAMA_LOG_ERROR("[KV-MOVE] device=%s: old base=%p (%llu bytes, freed), new base=%p, tensor '%s' now at %p\n",
                             ggml_backend_buft_name(buft),
                             kv_alloc_->retained_base(buft),
                             (unsigned long long)kv_alloc_->retained_bytes(buft),
                             kv_alloc_->base_new(buft),
                             first->name,
                             (const void *)first->data);
-            LLAMA_LOG_ERROR("[KV-ZERO] device=%s: zeroed old base=%p len=%llu\n",
+        }
+    }
+
+    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
+        if (kv_alloc_->retained_base(buft)) {
+            LLAMA_LOG_ERROR("[KV-FREE] device=%s: base=%p size=%llu bytes\n",
                             ggml_backend_buft_name(buft),
                             kv_alloc_->retained_base(buft),
                             (unsigned long long)kv_alloc_->retained_bytes(buft));
         }
     }
+    kv_alloc_->release_retained_regions();
 
     // Note: allocated_cells_ and v_cells[] are untouched - the new region holds exactly the same
     // number of cells with the same layout. Callers must invalidate cached graphs after a move

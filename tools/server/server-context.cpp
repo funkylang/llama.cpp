@@ -1593,11 +1593,10 @@ private:
             // Each slot gets one allocator whose bytes-per-cell are derived from the
             // context's own KV layout (real per-device breakdown).
             //
-            // TEST VERSION (pointer-update validation, single-slot runs): allocators start at
-            // the FULL pool size (initial_cells == 0 -> context's own cell count), so a slot's
-            // memory matches the context layout exactly and no on-demand growth ever happens.
-            // On the 2nd completion request the KV pool is relocated to a fresh same-size
-            // buffer (llama_memory_kv_pure_move) to exercise + verify the pointer-update path.
+            // PER-PROMPT BUFFER MANAGEMENT: allocators start at the FULL pool size
+            // (initial_cells == 0 -> context's own cell count). On each new completion
+            // request (#2+) the slot's KV pool is relocated to a fresh same-size buffer
+            // and the old region is freed (see the sequential decode path).
             const uint32_t initial_cells = 0;
 
             for (int i = 0; i < params_base.n_parallel; i++) {
@@ -4513,20 +4512,19 @@ private:
 
                             llama_memory_t slot_mem = ms.slot_memories[ms.sched_current];
                             if (slot_mem) {
-                                // TEST VERSION: count completion requests. On the 2nd one, relocate
-                                // this slot's KV pool into a fresh same-size buffer (one contiguous
-                                // copy + re-point every pointer) to validate the pointer-update
-                                // path with live data. The old region is retained and will be zeroed
-                                // in a follow-up step; correct output while it holds zeros proves
-                                // that no stale reference survived the move.
+                                // PER-PROMPT BUFFER MANAGEMENT: on each new completion request
+                                // (#2+), relocate this slot's KV pool into a fresh full-size
+                                // buffer — one contiguous copy per device + re-point every
+                                // pointer (validated live on rocky2 2026-12-05) — then free
+                                // the old region. The init-time pool serves request #1.
                                 if (slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
                                     ms.n_completions++;
                                     SLT_INF(slot, "multi-slot: completion request #%d\n", ms.n_completions);
 
-                                    if (ms.n_completions == 2) {
+                                    if (ms.n_completions >= 2) {
                                         const bool moved = llama_memory_kv_pure_move(slot.ctx_tgt, slot_mem);
-                                        SLT_INF(slot, "multi-slot: KV pure move on 2nd completion: %s\n",
-                                                moved ? "done" : "FAILED");
+                                        SLT_INF(slot, "multi-slot: KV pool relocated on completion #%d: %s\n",
+                                                ms.n_completions, moved ? "done" : "FAILED");
                                     }
                                 }
 

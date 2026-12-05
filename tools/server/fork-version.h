@@ -4,4 +4,4 @@
 // updated on every fork commit with the ACTUAL current time at update (strict ordering);
 // printed as the first startup message of llama-server so the running build can be identified
 
-static const char * FORK_VERSION = "2026-12-05 22:57:58 Zero retained old KV region after pure move (canary)";
+static const char * FORK_VERSION = "2026-12-05 23:33:01 Per-prompt KV pool relocation + full malloc/move/free logging";
