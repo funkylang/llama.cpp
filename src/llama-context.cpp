@@ -1061,16 +1061,10 @@ llama_memory_t llama_context::get_memory() const {
     return memory.get();
 }
 
-void llama_context::set_active_memory(llama_memory_t mem) {
-    // non-owning control: the caller (e.g. server multi-slot table) keeps ownership
-    // of every memory, so switching never frees a slot's KV data. Swapping `memory`
-    // here drops any previous pointer; if it was the context's own auto-created
-    // memory it is released now, and any prior no-op-controlled external one is not
-    // double-freed because its deleter is a no-op.
-    memory = llama_memory_ptr(mem, [](llama_memory_i *) {});
-
-    // graphs reference the previous memory's KV tensors; force them to rebind on
-    // the next reserve, and drop cached results so they are not reused across memories.
+void llama_context::invalidate_graph_caches() {
+    // graphs reference the KV tensors through views that snapshot their data pointers at
+    // build time; whenever those pointers move (memory swap, pool reallocation) every cached
+    // result is dropped so the next builds rebind to the live tensors.
     sched_need_reserve = true;
     gf_res_prev_active = nullptr;
     for (auto & res : gf_res_prev) {
@@ -1079,6 +1073,17 @@ void llama_context::set_active_memory(llama_memory_t mem) {
     if (gf_res_reserve) {
         gf_res_reserve->reset();
     }
+}
+
+void llama_context::set_active_memory(llama_memory_t mem) {
+    // non-owning control: the caller (e.g. server multi-slot table) keeps ownership
+    // of every memory, so switching never frees a slot's KV data. Swapping `memory`
+    // here drops any previous pointer; if it was the context's own auto-created
+    // memory it is released now, and any prior no-op-controlled external one is not
+    // double-freed because its deleter is a no-op.
+    memory = llama_memory_ptr(mem, [](llama_memory_i *) {});
+
+    invalidate_graph_caches();
 }
 
 // fork multi-slot: build an additional memory that is dimensionally identical to this
@@ -5236,15 +5241,25 @@ void llama_memory_free(llama_memory_t mem) {
     delete mem;
 }
 
-bool llama_memory_ensure_kv_capacity(llama_memory_t mem, uint32_t n_cells) {
-    if (!mem) {
+bool llama_memory_ensure_kv_capacity(llama_context * ctx, llama_memory_t mem, uint32_t n_cells) {
+    if (!mem || !ctx) {
         return false;
     }
 
     auto * mem_i = static_cast<llama_memory_i *>(mem);
 
+    const uint32_t cells_before = mem_i->get_kv_allocated_cells();
+
     // Delegate to kv_grow_if_needed which handles the allocation logic for external allocators.
-    return mem_i->kv_grow_if_needed(n_cells);
+    const bool ok = mem_i->kv_grow_if_needed(n_cells);
+
+    // a reallocation relocates every KV tensor and frees the old buffer; any cached graphs
+    // still hold views of the old addresses, so drop them before anything is decoded again.
+    if (ok && mem_i->get_kv_allocated_cells() > cells_before) {
+        ctx->invalidate_graph_caches();
+    }
+
+    return ok;
 }
 
 void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t initial_cells) {

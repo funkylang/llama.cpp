@@ -4505,7 +4505,7 @@ private:
 
                             llama_memory_t slot_mem = ms.slot_memories[ms.sched_current];
                             if (slot_mem) {
-                                bool ok = llama_memory_ensure_kv_capacity(slot_mem, n_required);
+                                bool ok = llama_memory_ensure_kv_capacity(slot.ctx_tgt, slot_mem, n_required);
                                 SLT_INF(slot, "multi-slot: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
                                         n_required, n_prompt);
 

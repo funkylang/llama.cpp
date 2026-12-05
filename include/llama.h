@@ -623,8 +623,11 @@ extern "C" {
     // Ensure the memory has at least n_cells allocated for its KV cache. Grows in fixed 8K
     // cell chunks if needed (allocation multiple). For multi-slot external allocator memories,
     // this pre-allocates VRAM so a large prompt doesn't trigger on-demand growth mid-stream.
-    // Returns true if the memory has enough capacity (already or after growing), false if growth failed.
-    LLAMA_API bool               llama_memory_ensure_kv_capacity(llama_memory_t mem, uint32_t n_cells);
+    // On a real grow the context's cached graphs are invalidated, since the KV tensors
+    // moved and their old buffer is freed.
+    // Returns true if the memory has enough capacity (already or after growing), false if
+    // growth failed.
+    LLAMA_API bool               llama_memory_ensure_kv_capacity(struct llama_context * ctx, llama_memory_t mem, uint32_t n_cells);
 
     // Multi-slot KV cache management
     // Create an initialized external KV allocator sized to exactly fit this context's KV

@@ -95,6 +95,12 @@ struct llama_context {
     // sched_reserve() the graphs rebind to the new memory's tensors.
     void set_active_memory(llama_memory_t mem);
 
+    // drop every cached graph result and mark the scheduler for re-reservation:
+    // cached graphs hold KV views that snapshot the tensor data pointers at build
+    // time, so they must be rebuilt whenever those pointers move (memory swap or
+    // pool reallocation) or they read freed storage
+    void invalidate_graph_caches();
+
     // return true if the memory was updated
     bool memory_update(bool optimize);
 
