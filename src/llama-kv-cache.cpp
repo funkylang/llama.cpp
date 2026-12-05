@@ -1472,6 +1472,123 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     return true;
 }
 
+// fork multi-slot test helper: relocate all KV data into a FRESH same-size buffer and re-point
+// every tensor at identical offsets. No shape or stride changes at all - the layout of the new
+// region is byte-for-byte identical to the old one, so the entire device region moves as ONE
+// contiguous copy (unlike resize_kv, where row offsets shift with kv_size). The existing
+// pointer-update machinery from resize_kv is reused verbatim: detach + ggml_tallocr_alloc
+// re-placement of each storage tensor, then stream views follow their source. The old region is
+// RETAINED by the allocator (not freed) so a follow-up step can zero it: if the model output
+// stays correct while the old region holds zeros, every pointer has verifiably moved.
+bool llama_kv_cache::pure_move_kv() {
+    if (!kv_alloc_ || !ctxs_bufs.use_external_buffers) {
+        LLAMA_LOG_ERROR("%s: kv_pure_move() only supported for externally-allocated (multi-slot) KV\n", __func__);
+        return false;
+    }
+
+    // Stage a same-size replacement buffer on every device (both old+new regions stay live).
+    if (!kv_alloc_->stage_move()) {
+        LLAMA_LOG_ERROR("%s: kv_pure_move() failed to stage new KV buffers\n", __func__);
+        return false;
+    }
+
+    bool all_ok = true;
+
+    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
+        ggml_backend_buffer_t new_buf = kv_alloc_->buffer_new(buft);
+        if (!new_buf) {
+            LLAMA_LOG_ERROR("%s: kv_pure_move() failed to obtain staged buffer for device\n", __func__);
+            all_ok = false;
+            continue;
+        }
+
+        // Size of the whole region on this device - the single contiguous copy length.
+        const uint64_t region_bytes = kv_alloc_->bytes_allocated(buft);
+
+        // Collect base storage tensors (K/V rows per layer) and their old data pointers, exactly
+        // as resize_kv() does - the re-placement below follows the same mechanism.
+        std::vector<ggml_tensor *> storages;
+        std::vector<char *>        old_data_ptrs;
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
+             t = ggml_get_next_tensor(ctx.get(), t)) {
+            if (t->view_src == nullptr && ggml_nelements(t) > 0) {
+                storages.push_back(t);
+                old_data_ptrs.push_back(static_cast<char *>(t->data));
+            }
+        }
+
+        // Re-place each storage tensor in the NEW buffer via ggml_tallocr_alloc: identical layout
+        // means identical offsets, but tallocr is the source of truth for padded placement (and
+        // it requires the tensors to be detached first).
+        struct ggml_tallocr tallocr = ggml_tallocr_new(new_buf);
+        for (ggml_tensor * t : storages) {
+            t->buffer = nullptr;
+            t->data   = nullptr;  // old_data_ptrs[] already captured the source bytes
+            if (ggml_tallocr_alloc(&tallocr, t) != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: kv_pure_move() failed to place KV tensor in new buffer\n", __func__);
+                all_ok = false;
+            }
+        }
+
+        // ONE contiguous copy of the whole device region (layout identical between old and new).
+        if (!kv_alloc_->copy_range(buft,
+                                   kv_alloc_->base_new(buft),
+                                   kv_alloc_->base_old(buft),
+                                   region_bytes)) {
+            LLAMA_LOG_ERROR("%s: kv_pure_move() failed to copy KV region (%llu bytes)\n", __func__,
+                           (unsigned long long)region_bytes);
+            all_ok = false;
+        }
+
+        // Update stream views so their data pointers follow the moved storage tensors
+        // (identical code path as resize_kv - no size change, offsets unchanged).
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
+             t = ggml_get_next_tensor(ctx.get(), t)) {
+            if (t->view_src == nullptr || ggml_nelements(t) == 0) {
+                continue;
+            }
+
+            t->ne[1] = t->view_src->ne[1];
+            t->data  = static_cast<char *>(t->view_src->data) + t->view_offs;
+        }
+    }
+
+    if (!all_ok) {
+        kv_alloc_->stage_abort();
+        return false;
+    }
+
+    // Commit keeping the OLD regions alive (canary: a follow-up step zeroes them to verify that
+    // no pointer still references them). All tensor data pointers already point into the new
+    // buffers.
+    if (!kv_alloc_->stage_commit_retain()) {
+        LLAMA_LOG_ERROR("%s: kv_pure_move() failed to commit staged move\n", __func__);
+        kv_alloc_->stage_abort();
+        return false;
+    }
+
+    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
+        const ggml_tensor * first = ggml_get_first_tensor(ctx.get());
+        if (first && first->view_src == nullptr && ggml_nelements(first) > 0) {
+            LLAMA_LOG_ERROR("[KV-MOVE] device=%s: old base=%p (retained %llu bytes, zero later), new base=%p, tensor '%s' now at %p\n",
+                            ggml_backend_buft_name(buft),
+                            kv_alloc_->retained_base(buft),
+                            (unsigned long long)kv_alloc_->retained_bytes(buft),
+                            kv_alloc_->base_new(buft),
+                            first->name,
+                            (const void *)first->data);
+        }
+    }
+
+    // Note: allocated_cells_ and v_cells[] are untouched - the new region holds exactly the same
+    // number of cells with the same layout. Callers must invalidate cached graphs after a move
+    // (llama_memory_kv_pure_move() does that via the context).
+    LLAMA_LOG_WARN("%s: KV cache moved to fresh buffers (same size, %u cells)\n",
+                   __func__, allocated_cells_);
+    return true;
+}
+
 uint32_t llama_kv_cache::get_allocated_cells() const {
     return allocated_cells_;
 }

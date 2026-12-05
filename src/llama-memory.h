@@ -191,6 +191,13 @@ struct llama_memory_i {
     // that do not track dynamic cell allocation.
     virtual uint32_t get_kv_allocated_cells() const { return 0; }
 
+    // fork multi-slot test helper: relocate this memory's externally-allocated KV pool into a
+    // fresh same-size buffer (one contiguous copy per device) and re-point every tensor at the
+    // identical offsets. No shape or stride changes. The old region is retained, not freed, so a
+    // follow-up step can zero it to verify that no stale pointer survived the move. Returns true
+    // only if a move happened; false when not externally backed or on allocation failure.
+    virtual bool kv_pure_move() { return false; }
+
     //
     // state write/read
     //

@@ -629,6 +629,15 @@ extern "C" {
     // growth failed.
     LLAMA_API bool               llama_memory_ensure_kv_capacity(struct llama_context * ctx, llama_memory_t mem, uint32_t n_cells);
 
+    // Multi-slot KV cache management (pointer-update test helper)
+    // Relocate 'mem's externally-allocated KV pool into a FRESH same-size buffer: one contiguous
+    // copy per device (identical layout), then re-point every tensor at the identical offsets.
+    // No tensor size or stride changes. The old region is retained (not freed) so a caller can
+    // later zero it to verify that no stale pointer survived the move. On success the context's
+    // cached graphs are invalidated, since all KV tensors now live at different addresses.
+    // Returns true only if the memory is externally backed and a move happened.
+    LLAMA_API bool               llama_memory_kv_pure_move(struct llama_context * ctx, llama_memory_t mem);
+
     // Multi-slot KV cache management
     // Create an initialized external KV allocator sized to exactly fit this context's KV
     // cache: the real bytes-per-cell for each participating device is read from the context's

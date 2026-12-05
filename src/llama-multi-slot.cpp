@@ -59,6 +59,7 @@ llama_multi_slot_kv_buffer::llama_multi_slot_kv_buffer(
 }
 
 llama_multi_slot_kv_buffer::~llama_multi_slot_kv_buffer() {
+    release_retained_region();
     if (buffer_) {
         ggml_backend_buffer_free(buffer_);
         buffer_ = nullptr;
@@ -266,6 +267,25 @@ bool llama_multi_slot_kv_buffer::grow_staged(uint32_t cells) {
     return true;
 }
 
+bool llama_multi_slot_kv_buffer::move_staged() {
+    if (staged_buf_) {
+        return true;  // already have a pending stage
+    }
+    if (buffer_ == nullptr || cells_allocated_ == 0) {
+        return false;  // nothing live to move yet
+    }
+    const size_t nbytes = bytes_allocated();
+
+    ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft_, nbytes);
+    if (!new_buf) {
+        return false;
+    }
+    staged_buf_   = new_buf;
+    staged_base_  = ggml_backend_buffer_get_base(new_buf);
+    staged_cells_ = cells_allocated_;
+    return true;
+}
+
 bool llama_multi_slot_kv_buffer::grow_staged_commit() {
     if (!staged_buf_) {
         return false;
@@ -278,6 +298,42 @@ bool llama_multi_slot_kv_buffer::grow_staged_commit() {
     staged_base_     = nullptr;
     staged_cells_    = 0;
     return true;
+}
+
+bool llama_multi_slot_kv_buffer::grow_staged_commit_retain() {
+    if (!staged_buf_) {
+        return false;
+    }
+    // keep the old region alive so a later step can zero it (canary: any stale pointer that
+    // still targets it will read zeros); free a previously retained one first (one move at a time)
+    release_retained_region();
+    retained_buf_   = buffer_;
+    retained_base_  = base_;
+    retained_bytes_ = bytes_allocated();
+
+    buffer_          = staged_buf_;
+    base_            = staged_base_;
+    cells_allocated_ = staged_cells_;
+    staged_buf_      = nullptr;
+    staged_base_     = nullptr;
+    staged_cells_    = 0;
+    return true;
+}
+
+bool llama_multi_slot_kv_buffer::clear_retained_region() {
+    if (!retained_buf_ || retained_bytes_ == 0) {
+        return true;  // nothing retained
+    }
+    return clear_range(retained_buf_, retained_base_, retained_bytes_);
+}
+
+void llama_multi_slot_kv_buffer::release_retained_region() {
+    if (retained_buf_) {
+        ggml_backend_buffer_free(retained_buf_);
+        retained_buf_   = nullptr;
+        retained_base_  = nullptr;
+        retained_bytes_ = 0;
+    }
 }
 
 void llama_multi_slot_kv_buffer::grow_staged_abort() {
@@ -409,6 +465,18 @@ bool llama_multi_slot_kv_allocator::stage_grow(uint32_t cells) {
     return all_ok;
 }
 
+bool llama_multi_slot_kv_allocator::stage_move() {
+    bool all_ok = true;
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && !dev_state.buffer->move_staged()) {
+            fprintf(stderr, "multi-slot-kv: FAILED to stage same-size move on device %s\n",
+                   ggml_backend_buft_name(buft));
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
 bool llama_multi_slot_kv_allocator::has_staged(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     return (it != devices_.end() && it->second.buffer && it->second.buffer->has_staged());
@@ -475,4 +543,51 @@ void llama_multi_slot_kv_allocator::stage_abort() {
             dev_state.buffer->grow_staged_abort();
         }
     }
+}
+
+bool llama_multi_slot_kv_allocator::stage_commit_retain() {
+    bool all_ok = true;
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && dev_state.buffer->has_staged()) {
+            if (!dev_state.buffer->grow_staged_commit_retain()) {
+                fprintf(stderr, "multi-slot-kv: FAILED to commit staged move on device %s\n",
+                       ggml_backend_buft_name(buft));
+                all_ok = false;
+            }
+        }
+    }
+    return all_ok;
+}
+
+void * llama_multi_slot_kv_allocator::retained_base(ggml_backend_buffer_type_t buft) const {
+    auto it = devices_.find(buft);
+    return (it != devices_.end() && it->second.buffer) ? it->second.buffer->retained_base() : nullptr;
+}
+
+uint64_t llama_multi_slot_kv_allocator::retained_bytes(ggml_backend_buffer_type_t buft) const {
+    auto it = devices_.find(buft);
+    return (it != devices_.end() && it->second.buffer) ? it->second.buffer->retained_bytes() : 0;
+}
+
+bool llama_multi_slot_kv_allocator::clear_retained_regions() {
+    bool all_ok = true;
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && !dev_state.buffer->clear_retained_region()) {
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+void llama_multi_slot_kv_allocator::release_retained_regions() {
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer) {
+            dev_state.buffer->release_retained_region();
+        }
+    }
+}
+
+uint64_t llama_multi_slot_kv_allocator::bytes_allocated(ggml_backend_buffer_type_t buft) const {
+    auto it = devices_.find(buft);
+    return (it != devices_.end() && it->second.buffer) ? it->second.buffer->bytes_allocated() : 0;
 }

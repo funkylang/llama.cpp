@@ -82,6 +82,9 @@ public:
 
     uint32_t get_kv_allocated_cells() const override { return mem_attn->get_kv_allocated_cells(); }
 
+    // fork multi-slot: pure move delegates to the attention KV cache as well.
+    bool kv_pure_move() override { return mem_attn->kv_pure_move(); }
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

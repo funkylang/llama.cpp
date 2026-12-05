@@ -78,6 +78,9 @@ public:
     // grow_staged(cells): alloc a larger buffer (rounded up); on success both bases are valid.
     //   Returns true even if already large enough (nothing staged) — caller must check needs_stage().
     bool grow_staged(uint32_t cells);
+    // Stage a replacement buffer of the SAME size as the current allocation (pure-move
+    // diagnostic: relocate data into a fresh block with an identical layout). True on success.
+    bool move_staged();
     // True if a stage is pending (a larger buffer was allocated, awaiting commit/abort).
     bool has_staged() const { return staged_buf_ != nullptr; }
     // Base of the OLD region (current tensors still point here) / NEW region.
@@ -89,6 +92,17 @@ public:
     ggml_backend_buffer_type_t buft() const { return buft_; }
     // Commit a pending stage: free old, promote new. No-op (false) if nothing staged.
     bool grow_staged_commit();
+    // Commit a pending stage keeping the OLD region alive (pointer-update canary testing): the
+    // promoted new buffer becomes live; the old one is retained so a consumer can zero or inspect
+    // it later and confirm nothing still references it. Release with release_retained_region().
+    bool grow_staged_commit_retain();
+    // Retained old region (null/0 when none): base + size in bytes.
+    void *   retained_base()  const { return retained_base_; }
+    uint64_t retained_bytes() const { return retained_bytes_; }
+    // Zero the retained region (backend-portable); no-op when none retained. Returns true on success.
+    bool clear_retained_region();
+    // Free the retained region; null-safe. Call only once no pointer can reference it anymore.
+    void release_retained_region();
     // Abort a pending stage: free the new buffer, keep the old.
     void grow_staged_abort();
 
@@ -103,6 +117,11 @@ private:
     ggml_backend_buffer_t staged_buf_ = nullptr;  // pending larger buffer
     void *                staged_base_ = nullptr;
     uint32_t              staged_cells_ = 0;
+
+    // old region kept alive by grow_staged_commit_retain() (canary testing), or null
+    ggml_backend_buffer_t retained_buf_   = nullptr;
+    void *                retained_base_  = nullptr;
+    uint64_t              retained_bytes_ = 0;
 
     // copy n_bytes from one region to another; CPU uses memcpy, GPU wraps as temp tensors
     bool move_data(ggml_backend_buffer_t src_buf, void * src_base,
@@ -180,6 +199,8 @@ public:
     // Stage a larger allocation on every device (both old+new buffers stay live). True on success
     // (or already large enough). Consumer checks has_staged(buft) to see if a stage is pending.
     bool     stage_grow(uint32_t cells);
+    // Stage same-size replacement buffers on every device (pure-move diagnostic, no grow).
+    bool     stage_move();
     bool     has_staged(ggml_backend_buffer_type_t buft) const;
     void *   base_old(ggml_backend_buffer_type_t buft) const;
     void *   base_new(ggml_backend_buffer_type_t buft) const;
@@ -193,6 +214,16 @@ public:
     // Commit/abort all pending stages.
     bool     stage_commit();
     void     stage_abort();
+    // Commit keeping every device's OLD region alive (pointer-update canary testing).
+    bool     stage_commit_retain();
+    // Retained (pre-move) region of one device: base + size, or null/0 when none.
+    void *   retained_base(ggml_backend_buffer_type_t buft) const;
+    uint64_t retained_bytes(ggml_backend_buffer_type_t buft) const;
+    // Zero (or free) every device's retained region; no-ops when nothing is retained.
+    bool     clear_retained_regions();
+    void     release_retained_regions();
+    // Bytes currently allocated on one device (its buffer region size), or 0 if none.
+    uint64_t bytes_allocated(ggml_backend_buffer_type_t buft) const;
 
 private:
     struct device_state {

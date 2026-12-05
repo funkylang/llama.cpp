@@ -237,6 +237,16 @@ public:
         return resize_kv(n_cells);
     }
 
+    // fork multi-slot diagnostic: relocate all KV data into a FRESH same-size buffer and
+    // re-point every tensor at identical offsets (no shape/stride change). Returns true if a
+    // move happened. Used to isolate the byte-copy/move path from the resize logic.
+    bool kv_pure_move() override { return pure_move_kv(); }
+
+    // fork multi-slot: perform the same-size KV buffer move (stages a fresh identical region,
+    // copies it in one contiguous block per device, re-points all tensors). The old region is
+    // retained by the allocator for canary inspection. See kv_pure_move().
+    bool pure_move_kv();
+
     uint32_t get_kv_allocated_cells() const override {
         return uses_external_buffers() ? get_allocated_cells() : 0;
     }

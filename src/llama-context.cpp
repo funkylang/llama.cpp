@@ -1141,7 +1141,12 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
         (init_params.n_kv_cache > 0 ? GGML_PAD(init_params.n_kv_cache, 256u) : cparams.n_ctx_seq) :
         uint64_t(cparams.n_seq_max) * cparams.n_ctx_seq;
 
-    if (!memory || kv_cells == 0 || initial_cells == 0) {
+    // initial_cells == 0 means "size the allocator to this context's FULL pool" (the same
+    // number of cells its own KV tensors hold), so a secondary memory built from it matches
+    // the layout exactly with no on-demand growth needed. Used by multi-slot test mode.
+    const uint32_t cells_to_use = (initial_cells == 0) ? (uint32_t)kv_cells : initial_cells;
+
+    if (!memory || kv_cells == 0 || cells_to_use == 0) {
         return configs;
     }
 
@@ -1156,7 +1161,7 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
         }
         llama_multi_slot_kv_device_config cfg;
         cfg.bytes_per_cell = bytes / kv_cells;
-        cfg.initial_cells  = initial_cells;
+        cfg.initial_cells  = cells_to_use;
         configs[buft]      = cfg;
     }
 
@@ -5262,8 +5267,29 @@ bool llama_memory_ensure_kv_capacity(llama_context * ctx, llama_memory_t mem, ui
     return ok;
 }
 
+bool llama_memory_kv_pure_move(llama_context * ctx, llama_memory_t mem) {
+    if (!mem || !ctx) {
+        return false;
+    }
+
+    auto * mem_i = static_cast<llama_memory_i *>(mem);
+
+    // Relocate the KV pool to a fresh same-size buffer and re-point every tensor. The old
+    // region is retained (zero it later to verify no stale pointer survived).
+    const bool ok = mem_i->kv_pure_move();
+
+    // The move re-points all KV tensors into a different buffer; cached graphs still hold
+    // views of the old addresses, so drop them before anything is decoded again.
+    if (ok) {
+        ctx->invalidate_graph_caches();
+    }
+
+    return ok;
+}
+
 void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t initial_cells) {
-    if (!ctx || initial_cells == 0) {
+    // NOTE: initial_cells == 0 is now VALID and means "use the context's full pool size".
+    if (!ctx) {
         return nullptr;
     }
 

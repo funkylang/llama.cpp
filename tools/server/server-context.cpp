@@ -1157,6 +1157,10 @@ private:
         
         // Per-slot memories (one per server_slot), using public API type
         std::vector<llama_memory_t> slot_memories;
+
+        // TEST VERSION: counts completion requests; the 2nd one triggers a KV pure move
+        // (relocation to a fresh same-size buffer) to validate the pointer-update path.
+        int32_t n_completions = 0;
         
         // Current active slot index (for tracking which memory is bound)
         int32_t active_slot = -1;
@@ -1587,10 +1591,14 @@ private:
             SRV_INF("%s", "multi-slot mode enabled, initializing allocators...\n");
 
             // Each slot gets one allocator whose bytes-per-cell are derived from the
-            // context's own KV layout (real per-device breakdown). Slots start at a small
-            // initial capacity and are meant to grow on demand — pre-reserving full-context
-            // pools per slot would exceed the server's VRAM budget (see concepts/ docs).
-            const uint32_t initial_cells = LLAMA_MULTI_SLOT_INITIAL_CELLS;
+            // context's own KV layout (real per-device breakdown).
+            //
+            // TEST VERSION (pointer-update validation, single-slot runs): allocators start at
+            // the FULL pool size (initial_cells == 0 -> context's own cell count), so a slot's
+            // memory matches the context layout exactly and no on-demand growth ever happens.
+            // On the 2nd completion request the KV pool is relocated to a fresh same-size
+            // buffer (llama_memory_kv_pure_move) to exercise + verify the pointer-update path.
+            const uint32_t initial_cells = 0;
 
             for (int i = 0; i < params_base.n_parallel; i++) {
                 void * handle = llama_context_create_kv_allocator(ctx_tgt, initial_cells);
@@ -4505,6 +4513,23 @@ private:
 
                             llama_memory_t slot_mem = ms.slot_memories[ms.sched_current];
                             if (slot_mem) {
+                                // TEST VERSION: count completion requests. On the 2nd one, relocate
+                                // this slot's KV pool into a fresh same-size buffer (one contiguous
+                                // copy + re-point every pointer) to validate the pointer-update
+                                // path with live data. The old region is retained and will be zeroed
+                                // in a follow-up step; correct output while it holds zeros proves
+                                // that no stale reference survived the move.
+                                if (slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                                    ms.n_completions++;
+                                    SLT_INF(slot, "multi-slot: completion request #%d\n", ms.n_completions);
+
+                                    if (ms.n_completions == 2) {
+                                        const bool moved = llama_memory_kv_pure_move(slot.ctx_tgt, slot_mem);
+                                        SLT_INF(slot, "multi-slot: KV pure move on 2nd completion: %s\n",
+                                                moved ? "done" : "FAILED");
+                                    }
+                                }
+
                                 bool ok = llama_memory_ensure_kv_capacity(slot.ctx_tgt, slot_mem, n_required);
                                 SLT_INF(slot, "multi-slot: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
                                         n_required, n_prompt);
