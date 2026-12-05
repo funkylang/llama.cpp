@@ -1053,7 +1053,7 @@ enum common_params_fit_status common_fit_params(
         // user-set n_gpu_layers / tensor_split only the pool size is taken (and the
         // standard fit procedure below is skipped, as it would abort on those settings).
         if (kv_split_active) {
-            LOG_INF("%s: computing unified KV split (kv_unified=%d as supplied, keep-free %.3f)\n",
+            LOG_INF("%s: computing KV layer split via llama_kv_split (kv_unified=%d as supplied, keep-free %.3f)\n",
                     __func__, (int) cparams->kv_unified, keep_free_ratio);
 
             const struct llama_kv_fit_result * result =
