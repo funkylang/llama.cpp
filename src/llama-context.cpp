@@ -645,23 +645,6 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
-        // [fork] multi-slot KV mode: skip resolve_fused_ops()'s probe graphs.
-        // The probes (FA / fused-kv-rows / DSV4-HC / top-k-mask) exist to detect
-        // device mismatches against one stable memory configuration; in multi-slot
-        // mode the per-slot memories live in external allocators and are swapped in
-        // at runtime via set_active_memory(), so their answers do not apply.
-        // Beyond that, on hybrid SSM+MTP models the probes' graph_reserve() pass
-        // builds a graph with zero token rows (resolve_fused_ops runs with the
-        // external-buffer n_seqs=1 sizing), which trips ggml reshape asserts at
-        // context init and aborts startup (rocky2, 2026-12-04). flash_attn itself
-        // stays governed by the caller's setting; only the probing is skipped.
-        if (params.kv_cache_multi_slot) {
-            cparams.auto_fa   = false;
-            cparams.auto_fkvr = false;
-            cparams.auto_fhc  = false;
-            cparams.auto_ftkm = false;
-        }
-
         sched_reserve();
 
         llama_ctx_dbg_vram("after sched_reserve");
@@ -846,14 +829,7 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    // In multi-slot mode with secondary memories (using external buffers), each memory has
-    // n_stream=1. We build graphs for 1 sequence at a time, switching the active memory per slot.
-    // Otherwise use the context's max sequence count.
-    uint32_t n_seqs = cparams.n_seq_max;
-    if (memory && static_cast<llama_kv_cache *>(memory.get())->uses_external_buffers()) {
-        n_seqs = 1;
-    }
-
+    const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
@@ -1116,13 +1092,18 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
 
     auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(external_allocator);
 
-    // Each secondary memory represents ONE slot/stream with its own independent buffer.
-    // Set n_seq_max = 1 so n_stream = 1 (single-stream tensors, no sharing).
-    llama_cparams cp = cparams;
-    cp.n_seq_max     = 1;
+    // Dimensional identity with this context's own memory is mandatory: sched_reserve()
+    // always builds graphs for cparams.n_seq_max sequences (read from the CONTEXT, not the
+    // active memory), so a secondary memory must present KV tensors with that same sequence
+    // dimension or the flash-attention mask/shape asserts fail. Only the KV DEPTH may shrink:
+    // set n_ctx_seq so the total cell count (n_seq_max x n_ctx_seq in non-unified layouts,
+    // n_ctx_seq otherwise — the same accounting kv_alloc_configs() uses for bytes-per-cell)
+    // fits the allocator's current capacity; resize_kv grows it on demand.
+    llama_cparams cp = cparams;   // inherits n_seq_max from this context — do not change it
 
-    const uint64_t cells = alloc->cells_allocated();
-    cp.n_ctx_seq        = (int32_t) std::max<uint64_t>(1, cells);
+    const uint64_t cells    = alloc->cells_allocated();
+    const uint64_t seq_span = cparams.kv_unified ? 1 : uint64_t(cparams.n_seq_max);
+    cp.n_ctx_seq            = (int32_t) std::max<uint64_t>(1, cells / seq_span);
 
     // same KV configuration as this context's own memory, backed by the external allocator.
     // n_kv_cache is 0: the physical pool size is governed by the allocator (its initial/grown
@@ -4904,7 +4885,6 @@ llama_context_params llama_context_default_params() {
         /*.n_samplers                  =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.n_kv_cache                  =*/ 0,
-        /*.kv_cache_multi_slot         =*/ false,
     };
 
     return result;

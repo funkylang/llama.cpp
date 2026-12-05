@@ -1778,10 +1778,6 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
-    // fork: multi-slot KV mode flag — the context uses it to skip resolve_fused_ops()
-    // probe graphs (see llama_context_params.kv_cache_multi_slot)
-    cparams.kv_cache_multi_slot = params.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT ||
-                                  params.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM;
     cparams.n_kv_cache      = params.n_kv_cache;
 
     cparams.type_k = params.cache_type_k;

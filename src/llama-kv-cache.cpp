@@ -1336,7 +1336,6 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         // Reshape each storage tensor to the new kv_size.
         for (ggml_tensor * t : storages) {
             t->ne[1] = (int64_t)new_kv;
-            t->nb[1] = (size_t)t->ne[0] * t->nb[0];  // stride for next kv position
             t->nb[2] = (size_t)t->ne[0] * new_kv * t->nb[0];  // stream stride (n_stream==1: unused)
         }
 
@@ -1357,27 +1356,16 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         // Migrate live data and zero the added tail cells for each row.
         for (size_t i = 0; i < storages.size(); ++i) {
             ggml_tensor * const t   = storages[i];
-            const size_t nb1        = t->nb[1];   // per-cell byte stride within one stream slice
-            const size_t old_stream_stride = (size_t)old_kv * nb1;
-            const size_t new_stream_stride = (size_t)new_kv * nb1;
+            const size_t nb1        = t->nb[1];   // per-cell byte stride (constant across the grow)
+            const size_t bytes_used = used_count * nb1;
 
-            for (uint32_t s = 0; s < n_stream; ++s) {
-                // Copy this stream's live cells: old buffer offset s*old_stride -> new buffer offset s*new_stride.
-                void * const dst_ptr = static_cast<char *>(t->data) + (size_t)s * new_stream_stride;
-                const char * src_ptr = static_cast<const char *>(old_data_ptrs[i]) + (size_t)s * old_stream_stride;
-
-                // Zero the whole grown row, then overwrite the live prefix.
-                if (!kv_alloc_->clear_range(buft, dst_ptr, new_stream_stride)) {
-                    LLAMA_LOG_ERROR("%s: resize_kv() clear failed for KV stream\n", __func__);
-                    all_ok = false;
-                    break;
-                }
-                const size_t bytes_used = (size_t)used_count * nb1;
-                if (bytes_used > 0 && !kv_alloc_->copy_range(buft, dst_ptr, src_ptr, bytes_used)) {
-                    LLAMA_LOG_ERROR("%s: resize_kv() copy failed for KV stream\n", __func__);
-                    all_ok = false;
-                    break;
-                }
+            if (!kv_alloc_->clear_range(buft, t->data, (size_t)new_kv * nb1)) {
+                LLAMA_LOG_ERROR("%s: resize_kv() clear failed for a KV row\n", __func__);
+                all_ok = false;
+            }
+            if (bytes_used > 0 && !kv_alloc_->copy_range(buft, t->data, old_data_ptrs[i], bytes_used)) {
+                LLAMA_LOG_ERROR("%s: resize_kv() copy failed for a KV row\n", __func__);
+                all_ok = false;
             }
         }
 
@@ -1390,9 +1378,6 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 
             // The view tracks its source's data pointer plus a fixed offset.
             t->ne[1] = t->view_src->ne[1];  // match the grown cells dim
-            for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-                t->nb[i] = t->view_src->nb[i];  // copy strides from source
-            }
             t->data  = static_cast<char *>(t->view_src->data) + t->view_offs;
         }
     }
