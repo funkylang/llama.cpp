@@ -1303,8 +1303,8 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     used_count = std::min(used_count, old_kv);
 
     // [RESIZE-DEBUG] Log initial state for tracking corruption
-    LLAMA_LOG_ERROR("[RESIZE-DEBUG] resize_kv: OLD=%u NEW=%u used=%u stream_max=%zu\n",
-                    old_kv, new_kv, used_count, n_stream);
+    LLAMA_LOG_ERROR("[RESIZE-DEBUG] resize_kv: OLD=%u NEW=%u used=%u stream_max=%u\n",
+                    old_kv, new_kv, used_count, (uint32_t)n_stream);
 
     // Stage a larger physical allocation on every device. KV rows are placed layer-major so their
     // byte offsets shift when kv_size grows; ggml_tallocr_alloc recomputes them correctly here.
@@ -1367,19 +1367,35 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         // We copy all old_kv cells across every stream - NOT just the "live" ones.
         // Physical cell indices can diverge from token positions (ring reuse), so keying
         // on seq_pos_max could drop live rows; copying the whole region is exact.
+        //
+        // Streams are copied individually (not one flat blob): a grow widens the per-stream
+        // stride nb[2] from old_kv*nb1 to new_kv*nb1, so each stream block must be relocated
+        // from its old offset to its widened new offset. A single contiguous copy would leave
+        // streams >= 1 packed at the old stride while tensor->nb[2] points them elsewhere,
+        // silently corrupting every non-first stream (reads land past the migrated data).
         for (size_t i = 0; i < storages.size(); ++i) {
-            ggml_tensor * const t   = storages[i];
-            const size_t nb1        = t->nb[1];                          // per-cell byte stride (constant across the grow)
-            const size_t bytes_new  = (size_t)new_kv * n_stream * nb1;   // whole new region, all streams
-            const size_t bytes_old  = (size_t)old_kv * n_stream * nb1;   // whole old region, all streams
+            ggml_tensor * const t      = storages[i];
+            const size_t nb1           = t->nb[1];                  // per-cell byte stride (constant across the grow)
+            const size_t nb2_new       = (size_t)new_kv * nb1;      // widened stream stride (matches t->nb[2])
+            const size_t nb2_old       = (size_t)old_kv * nb1;      // old stream stride in the source region
+            const size_t bytes_per_strm = nb2_old;                  // one stream's old region
+            const size_t bytes_new     = nb2_new * n_stream;        // whole new region, all streams
 
             if (!kv_alloc_->clear_range(buft, t->data, bytes_new)) {
                 LLAMA_LOG_ERROR("%s: resize_kv() clear failed for a KV row\n", __func__);
                 all_ok = false;
             }
-            if (bytes_old > 0 && !kv_alloc_->copy_range(buft, t->data, old_data_ptrs[i], bytes_old)) {
-                LLAMA_LOG_ERROR("%s: resize_kv() copy failed for a KV row\n", __func__);
-                all_ok = false;
+            if (bytes_per_strm > 0) {
+                char * const dst_base = static_cast<char *>(t->data);
+                const char * const src_base = old_data_ptrs[i];
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    char * dst_s   = dst_base + s * nb2_new;
+                    const char * src_s = src_base + s * nb2_old;
+                    if (!kv_alloc_->copy_range(buft, dst_s, src_s, bytes_per_strm)) {
+                        LLAMA_LOG_ERROR("%s: resize_kv() copy failed for a KV row (stream %u)\n", __func__, s);
+                        all_ok = false;
+                    }
+                }
             }
         }
 
@@ -1391,11 +1407,11 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             
             LLAMA_LOG_ERROR("[RESIZE-DEBUG] Migration verification (first 16 bytes):\n");
             LLAMA_LOG_ERROR("[RESIZE-DEBUG]   OLD src: %p [%02x %02x %02x %02x %02x %02x %02x %02x ...]\n",
-                           (void *)src_bytes,
+                           reinterpret_cast<const void *>(src_bytes),
                            src_bytes[0], src_bytes[1], src_bytes[2], src_bytes[3],
                            src_bytes[4], src_bytes[5], src_bytes[6], src_bytes[7]);
             LLAMA_LOG_ERROR("[RESIZE-DEBUG]   NEW dst: %p [%02x %02x %02x %02x %02x %02x %02x %02x ...]\n",
-                           (void *)dst_bytes,
+                           reinterpret_cast<const void *>(dst_bytes),
                            dst_bytes[0], dst_bytes[1], dst_bytes[2], dst_bytes[3],
                            dst_bytes[4], dst_bytes[5], dst_bytes[6], dst_bytes[7]);
             
