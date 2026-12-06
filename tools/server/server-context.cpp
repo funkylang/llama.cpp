@@ -49,6 +49,70 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// Multi-slot mode: create per-slot KV backing for one context — n_parallel allocators
+// (sized from THAT context's own KV layout; initial_cells = 0 means full pool size) plus
+// one allocator-backed memory each. Common to the main and the draft/MTP contexts so
+// both are relocated per prompt. The caller owns the returned objects (release them in
+// reverse order: memories first, then allocators). With optional=true, a context without
+// an independent KV cache (e.g. shared-memory MTP reading the target's KV) is skipped
+// instead of failing.
+static bool ms_backing_init(
+        llama_context * ctx,
+        int n_parallel,
+        const char * tag,
+        bool optional,
+        std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> & allocators,
+        std::vector<llama_memory_t> & slot_memories) {
+    if (!ctx) {
+        return true;
+    }
+
+    // Probe the context's KV layout first: the factory sizes from the context's own
+    // memory breakdown, so a nullptr answer means there is no independent KV to back.
+    void * handle = llama_context_create_kv_allocator(ctx, 0);
+    if (!handle) {
+        if (optional) {
+            SRV_INF("multi-slot: [%s] context has no independent KV cache - skipping per-slot backing\n", tag);
+            return true;
+        }
+
+        SRV_ERR("multi-slot: failed to create KV allocator [%s]\n", tag);
+        return false;
+    }
+
+    for (int i = 0; i < n_parallel; i++) {
+        if (i > 0) {
+            handle = llama_context_create_kv_allocator(ctx, 0);
+            if (!handle) {
+                SRV_ERR("multi-slot: failed to create KV allocator [%s] for slot %d\n", tag, i);
+                return false;
+            }
+        }
+
+        auto alloc = std::unique_ptr<llama_multi_slot_kv_allocator>(
+                static_cast<llama_multi_slot_kv_allocator *>(handle));
+
+        SRV_INF("multi-slot: [%s] slot %d allocator initialized (%u cells, ~%.0f MiB total)\n",
+                tag, i, alloc->cells_allocated(), (double)alloc->total_bytes() / (1024.0 * 1024.0));
+
+        allocators.push_back(std::move(alloc));
+    }
+
+    slot_memories.resize(n_parallel, nullptr);
+    for (int i = 0; i < n_parallel; i++) {
+        slot_memories[i] = llama_memory_create_with_alloc(ctx, allocators[i].get());
+        if (!slot_memories[i]) {
+            SRV_ERR("multi-slot: failed to create KV memory [%s] for slot %d\n", tag, i);
+            return false;
+        }
+
+        SRV_INF("multi-slot: [%s] slot %d memory ready (%u cells)\n",
+                tag, i, allocators[i]->cells_allocated());
+    }
+
+    return true;
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -1158,6 +1222,11 @@ private:
         // Per-slot memories (one per server_slot), using public API type
         std::vector<llama_memory_t> slot_memories;
 
+        // MTP (draft) context backing — same shape as above, created via the same common
+        // helper so the draft/MTP context is relocated per prompt too.
+        std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> allocators_dft;
+        std::vector<llama_memory_t> slot_memories_dft;
+
         // TEST VERSION: counts completion requests; the 2nd one triggers a KV pure move
         // (relocation to a fresh same-size buffer) to validate the pointer-update path.
         int32_t n_completions = 0;
@@ -1193,6 +1262,15 @@ private:
             }
             ms.slot_memories.clear();
             ms.allocators.clear(); // frees each allocator's device buffers
+
+            for (llama_memory_t mem : ms.slot_memories_dft) {
+                if (mem) {
+                    llama_memory_free(mem);
+                }
+            }
+            ms.slot_memories_dft.clear();
+            ms.allocators_dft.clear(); // frees each allocator's device buffers
+
             ms.enabled = false;
         }
 
@@ -1590,45 +1668,14 @@ private:
             ms.enabled = true;
             SRV_INF("%s", "multi-slot mode enabled, initializing allocators...\n");
 
-            // Each slot gets one allocator whose bytes-per-cell are derived from the
-            // context's own KV layout (real per-device breakdown).
-            //
             // PER-PROMPT BUFFER MANAGEMENT: allocators start at the FULL pool size
             // (initial_cells == 0 -> context's own cell count). On each new completion
             // request (#2+) the slot's KV pool is relocated to a fresh same-size buffer
-            // and the old region is freed (see the sequential decode path).
-            const uint32_t initial_cells = 0;
-
-            for (int i = 0; i < params_base.n_parallel; i++) {
-                void * handle = llama_context_create_kv_allocator(ctx_tgt, initial_cells);
-                if (!handle) {
-                    SRV_ERR("multi-slot: failed to create KV allocator for slot %d\n", i);
-                    return false;
-                }
-
-                auto alloc = std::unique_ptr<llama_multi_slot_kv_allocator>(
-                        static_cast<llama_multi_slot_kv_allocator *>(handle));
-
-                SRV_INF("multi-slot: slot %d allocator initialized (%u cells, ~%.0f MiB total)\n",
-                        i, alloc->cells_allocated(), (double)alloc->total_bytes() / (1024.0 * 1024.0));
-
-                ms.allocators.push_back(std::move(alloc));
-            }
-
-            // Create one memory per slot, backed by that slot's allocator. These become the
-            // slots' actual KV storage: multi-slot decode switches the active memory to a
-            // slot's memory before processing it (see the sequential decode path), so each
-            // agent's KV state persists independently in its own pool.
-            ms.slot_memories.resize(params_base.n_parallel, nullptr);
-            for (int i = 0; i < params_base.n_parallel; i++) {
-                ms.slot_memories[i] = llama_memory_create_with_alloc(ctx_tgt, ms.allocators[i].get());
-                if (!ms.slot_memories[i]) {
-                    SRV_ERR("multi-slot: failed to create KV memory for slot %d\n", i);
-                    return false;
-                }
-
-                SRV_INF("multi-slot: slot %d memory ready (%u cells)\n",
-                        i, ms.allocators[i]->cells_allocated());
+            // and the old region is freed (see the sequential decode path). The common
+            // helper serves both contexts so their per-slot pools move in lockstep.
+            if (!ms_backing_init(ctx_tgt, params_base.n_parallel, "main", false, ms.allocators, ms.slot_memories) ||
+                !ms_backing_init(ctx_dft, params_base.n_parallel, "mtp",  true,  ms.allocators_dft, ms.slot_memories_dft)) {
+                return false;
             }
         }
 
@@ -3924,6 +3971,14 @@ private:
             // non-external memory, so the stale pointer would otherwise dangle.)
             llama_batch_ext_set_mem(batch.view.batch.get(), llama_get_memory(ctx_tgt));
 
+            // The draft/MTP context's per-slot pools switch in lockstep. Its decode batches are
+            // long-lived (built at spec init) and captured the original memory, so they must be
+            // re-pointed too — set_active_memory destroys that stale memory underneath them.
+            if (!ms.slot_memories_dft.empty() && ms.sched_current < (int32_t)ms.slot_memories_dft.size()) {
+                llama_context_set_active_memory(ctx_dft, ms.slot_memories_dft[ms.sched_current]);
+                common_speculative_sync_batch_mem(spec.get(), llama_get_memory(ctx_dft));
+            }
+
             SRV_INF("multi-slot: active memory switched to slot %d\n", ms.sched_current);
             ms.active_slot = ms.sched_current;
         }
@@ -4525,6 +4580,15 @@ private:
                                         const bool moved = llama_memory_kv_pure_move(slot.ctx_tgt, slot_mem);
                                         SLT_INF(slot, "multi-slot: KV pool relocated on completion #%d: %s\n",
                                                 ms.n_completions, moved ? "done" : "FAILED");
+
+                                        // The draft/MTP pool of this slot moves in lockstep — same
+                                        // full-size buffer and single-memcpy relocation as main.
+                                        if (!ms.slot_memories_dft.empty() &&
+                                            ms.sched_current < (int32_t)ms.slot_memories_dft.size()) {
+                                            const bool moved_dft = llama_memory_kv_pure_move(ctx_dft, ms.slot_memories_dft[ms.sched_current]);
+                                            SLT_INF(slot, "multi-slot: MTP KV pool relocated on completion #%d: %s\n",
+                                                    ms.n_completions, moved_dft ? "done" : "FAILED");
+                                        }
                                     }
                                 }
 

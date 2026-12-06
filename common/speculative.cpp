@@ -215,12 +215,22 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // Re-point the internal decode batches at a context memory that changed underneath them:
+    // the batches capture the context's active memory at construction time, so callers must
+    // sync them whenever it is switched (e.g. multi-slot mode swapping per-slot KV pools).
+    // No-op for implementations without persistent GPU batches.
+    virtual void sync_batch_mem(llama_memory_t /*mem*/) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
     common_params_speculative_draft params;
 
     common_batch batch;
+
+    void sync_batch_mem(llama_memory_t mem) override {
+        llama_batch_ext_set_mem(batch.batch.get(), mem);
+    }
 
     // zero row at the draft input width, stands in for target embeddings the draft cannot read
     std::vector<float> zeros;
@@ -517,6 +527,11 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     common_params_speculative_draft params;
     common_batch batch;     // decoder input, (token, g_embd) pairs
     common_batch batch_enc; // encoder input, built from the extracted target features
+
+    void sync_batch_mem(llama_memory_t mem) override {
+        llama_batch_ext_set_mem(batch.batch.get(), mem);
+        llama_batch_ext_set_mem(batch_enc.batch.get(), mem);
+    }
 
     std::vector<common_sampler_ptr> smpls;
 
@@ -986,6 +1001,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     common_batch batch;        // noise tokens
     common_batch batch_inject; // target features for KV cache injection
+
+    void sync_batch_mem(llama_memory_t mem) override {
+        llama_batch_ext_set_mem(batch.batch.get(), mem);
+        llama_batch_ext_set_mem(batch_inject.batch.get(), mem);
+    }
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
 
@@ -1794,6 +1814,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
     common_batch batch;
+
+    void sync_batch_mem(llama_memory_t mem) override {
+        llama_batch_ext_set_mem(batch.batch.get(), mem);
+    }
 
     std::vector<common_sampler_ptr> smpls;
 
@@ -3427,6 +3451,19 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+// Re-point the implementations' persistent decode batches at a new active memory of the
+// draft context (multi-slot mode swaps it per slot). Must run after every
+// llama_context_set_active_memory on the draft context.
+void common_speculative_sync_batch_mem(common_speculative * spec, llama_memory_t mem) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->sync_batch_mem(mem);
+    }
 }
 
 void common_speculative_draft(common_speculative * spec) {
