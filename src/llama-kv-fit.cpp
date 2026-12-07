@@ -765,51 +765,32 @@ static int kvfit_warmup_decode(llama_context * ctx, const std::vector<int32_t> &
         return 0;
     }
 
-    // batch construction follows fllama.c exactly (and it does not crash):
-    // raw mallocs, a flat seq_id pointer array without per-token inner
-    // allocations, and manual frees.
-    int seq_id = 0;   // non-const: batch.seq_id pointers must stay valid during llama_decode
-
-    auto build_batch = [&](std::vector<int32_t> * tok_vec, int32_t pos_start, bool logits_last_only) {
-        const size_t n = tok_vec->size();
-        llama_batch batch;
-        batch.n_tokens = (int32_t)n;
-        batch.token    = (llama_token *)  malloc(n * sizeof(llama_token));
-        batch.embd     = nullptr;
-        batch.pos      = (llama_pos *)     malloc(n * sizeof(llama_pos));
-        batch.n_seq_id = (int32_t *)       malloc(n * sizeof(int32_t));
-        batch.seq_id   = (llama_seq_id **) malloc(n * sizeof(llama_seq_id *));
-        batch.logits   = (int8_t *)        malloc(n);
-        for (size_t i = 0; i < n; ++i) {
-            batch.token[i]    = (*tok_vec)[i];
-            batch.pos[i]      = pos_start + (llama_pos)i;
-            batch.n_seq_id[i] = 1;
-            batch.seq_id[i]   = &seq_id;
-            // output only at the single marked position, else no outputs
-            batch.logits[i]   = logits_last_only && i == n - 1 ? 1 : 0;
-        }
-        return batch;
-    };
-
-    auto free_batch = [](llama_batch & batch) {
-        free(batch.token);
-        free(batch.pos);
-        free(batch.n_seq_id);
-        free(batch.seq_id);   // the pointer array only — seq_id[i] point into seq_id above
-        free(batch.logits);
-    };
-
     // prefill: submit the prompt in n_batch-sized chunks (the backend
     // subdivides each into ubatches internally — same graph sizes as
     // production). Positions stay contiguous across chunks.
     const int32_t n_batch = llama_n_batch(ctx);
     for (int32_t start = 0; start < n_tok; start += n_batch) {
         const int32_t end = std::min(n_tok, start + n_batch);
-        std::vector<int32_t> chunk(tokens.begin() + start, tokens.begin() + end);
+
+        struct llama_batch_ext * batch = llama_batch_ext_init(ctx);
+        if (!batch) {
+            LLAMA_LOG_ERROR("kvfit: warmup prefill batch init failed at token %d\n", start);
+            return 0;
+        }
+        for (int32_t i = start; i < end; ++i) {
+            const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+            const llama_pos pos = i;
+            if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos)) {
+                llama_batch_ext_free(batch);
+                LLAMA_LOG_ERROR("kvfit: warmup prefill batch build failed at token %d\n", start);
+                return 0;
+            }
+        }
         // only the final chunk's last token produces logits
-        llama_batch batch = build_batch(&chunk, start, end == n_tok);
-        const int rc = llama_decode(ctx, batch);
-        free_batch(batch);
+        llama_batch_ext_set_output_logits(batch, end - start - 1, end == n_tok);
+
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+        llama_batch_ext_free(batch);
         if (rc != 0) {
             LLAMA_LOG_ERROR("kvfit: warmup prefill decode failed at token %d\n", start);
             return 0;
@@ -817,12 +798,23 @@ static int kvfit_warmup_decode(llama_context * ctx, const std::vector<int32_t> &
     }
 
     // a few generate steps so the single-token decode path is exercised too
-    std::vector<int32_t> next(1);
     for (int g = 0; g < 4; ++g) {
-        next[0] = tokens[n_tok - 1];
-        llama_batch gb = build_batch(&next, n_tok + g, true);
-        const int rc = llama_decode(ctx, gb);
-        free_batch(gb);
+        struct llama_batch_ext * batch = llama_batch_ext_init(ctx);
+        if (!batch) {
+            LLAMA_LOG_ERROR("kvfit: warmup generate batch init failed at step %d\n", g);
+            break;
+        }
+        const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[n_tok - 1]);
+        const llama_pos pos = n_tok + g;
+        if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) ||
+            !llama_batch_ext_set_output_logits(batch, idx, true)) {
+            llama_batch_ext_free(batch);
+            LLAMA_LOG_ERROR("kvfit: warmup generate batch build failed at step %d\n", g);
+            break;
+        }
+
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+        llama_batch_ext_free(batch);
         if (rc != 0) {
             LLAMA_LOG_ERROR("kvfit: warmup generate decode %d failed\n", g);
             break;

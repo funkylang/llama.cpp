@@ -109,8 +109,8 @@ int main(int argc, char ** argv) {
         // Cells are not contiguous in memory per stream? No: within a stream, cell j is at
         // s*nb2 + j*nb1. Capture each cell separately (they ARE contiguous along nb1).
         before[s].resize(nb1 * n);
-        for (int j = 0; j < n; ++j) {
-            const uint8_t * src = old_base + s * nb2_old + j * nb1;
+        for (size_t j = 0; j < n; ++j) {
+            const uint8_t * src = old_base + size_t(s) * nb2_old + j * nb1;
             std::memcpy(before[s].data() + j * nb1, src, nb1);
         }
     }
@@ -136,8 +136,8 @@ int main(int argc, char ** argv) {
         const size_t n = cells_per_stream[s];
         std::vector<uint8_t> after(nb1 * n);
         bool ok = true;
-        for (int j = 0; j < n; ++j) {
-            const uint8_t * src = new_base + s * nb2_new + j * nb1;
+        for (size_t j = 0; j < n; ++j) {
+            const uint8_t * src = new_base + size_t(s) * nb2_new + j * nb1;
             std::memcpy(after.data() + j * nb1, src, nb1);
             if (std::memcmp(before[s].data() + j * nb1, after.data() + j * nb1, nb1) != 0) {
                 ok = false;

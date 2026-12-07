@@ -50,7 +50,6 @@ struct llama_cparams {
     bool no_perf;
     bool op_offload;
     bool kv_unified;
-    bool no_internal_kv_alloc; // multi-slot mode: skip internal KV cache allocation
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
