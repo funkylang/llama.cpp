@@ -121,8 +121,7 @@ enum llama_example {
 enum common_kv_cache_mode {
     COMMON_KV_CACHE_MODE_UNIFIED          = 0, // single shared buffer across all sequences
     COMMON_KV_CACHE_MODE_NON_UNIFIED      = 1, // per-sequence regions (default)
-    COMMON_KV_CACHE_MODE_MULTI_SLOT       = 2, // per-slot isolated dynamically-sized pools (no VMM)
-    COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM   = 3, // per-slot isolated pools via VMM mapping
+    COMMON_KV_CACHE_MODE_STREAM           = 2, // isolated dynamically-sized pool per sequence
 };
 
 enum common_sampler_type {

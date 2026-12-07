@@ -58,7 +58,7 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // instead of failing.
 // Multi-slot mode support. Plain data describing the per-slot external KV backing; kept at
 // file scope so the lazy-creation helper (below) can reference it before server_context_impl.
-// When kv_cache_mode == MULTI_SLOT, each slot gets its own allocator + memory, created lazily
+// When kv_cache_mode == STREAM, each slot gets its own allocator + memory, created lazily
 // on first use (ms_ensure_slot_backing) and switched per prompt in lockstep for both contexts.
 struct multi_slot_state {
     bool enabled = false;
@@ -1666,9 +1666,8 @@ private:
             return false;
         }
 
-        // Initialize multi-slot mode if enabled
-        if (params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT || 
-            params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM) {
+        // Initialize stream mode if enabled
+        if (params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_STREAM) {
             
             ms.enabled = true;
             SRV_INF("%s", "multi-slot mode enabled\n");

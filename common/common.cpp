@@ -1750,11 +1750,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
-    // stream mode (multi-slot): each sequence owns an isolated pool and every batch
-    // addresses stream 0 only, so a context must never carry more than one sequence
+    // stream mode: each sequence owns an isolated pool and every batch addresses
+    // stream 0 only, so a context must never carry more than one sequence
     // (dividing n_ctx by the slot count would wrongly shrink the per-stream pools)
-    cparams.n_seq_max         = (params.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT ||
-                                 params.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM) ?
+    cparams.n_seq_max         = params.kv_cache_mode == COMMON_KV_CACHE_MODE_STREAM ?
                                 1 : params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);

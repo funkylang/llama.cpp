@@ -130,11 +130,10 @@ static bool server_prepare_params(common_params & params, server_role_type role_
 
         if (params.n_parallel < 0) {
             // --parallel auto forces unified KV (kv_unified = true below). That directly
-            // contradicts multi-slot mode, which needs per-slot isolated (non-unified)
+            // contradicts stream mode, which needs per-slot isolated (non-unified)
             // buffers. Reject the combination instead of silently clobbering the mode.
-            if (params.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT ||
-                params.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM) {
-                SRV_ERR("--parallel auto forces unified KV cache, which contradicts multi-slot "
+            if (params.kv_cache_mode == COMMON_KV_CACHE_MODE_STREAM) {
+                SRV_ERR("--parallel auto forces unified KV cache, which contradicts stream "
                         "mode (per-slot isolated buffers). Set --parallel N explicitly.\n");
                 return false;
             }

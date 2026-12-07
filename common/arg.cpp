@@ -1273,8 +1273,7 @@ static const char * kv_cache_mode_name(enum common_kv_cache_mode m) {
     switch (m) {
         case COMMON_KV_CACHE_MODE_UNIFIED:       return "unified";
         case COMMON_KV_CACHE_MODE_NON_UNIFIED:   return "non-unified";
-        case COMMON_KV_CACHE_MODE_MULTI_SLOT:    return "multi-slot";
-        case COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM:return "multi-slot-vmm";
+        case COMMON_KV_CACHE_MODE_STREAM:        return "stream";
         default:                                 return "?";
     }
 }
@@ -1690,7 +1689,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_CACHE_SIZE").set_examples({ LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
-        { "--kv-cache" }, "{unified,non-unified,multi-slot,multi-slot-vmm}",
+        { "--kv-cache" }, "{unified,non-unified,stream}",
         "KV cache allocation mode (default: non-unified).\n"
         "conflicts with an explicit -kvu/--no-kv-unified that disagrees",
         [](common_params & params, const std::string & value) {
@@ -1698,14 +1697,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.kv_cache_mode = COMMON_KV_CACHE_MODE_UNIFIED;
             } else if (value == "non-unified" || value == "nonunified") {
                 params.kv_cache_mode = COMMON_KV_CACHE_MODE_NON_UNIFIED;
-            } else if (value == "multi-slot") {
-                params.kv_cache_mode = COMMON_KV_CACHE_MODE_MULTI_SLOT;
-            } else if (value == "multi-slot-vmm") {
-                params.kv_cache_mode = COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM;
+            } else if (value == "stream") {
+                params.kv_cache_mode = COMMON_KV_CACHE_MODE_STREAM;
             } else {
                 throw std::invalid_argument(
                     "unknown --kv-cache value '" + value + "' "
-                    "(expected unified, non-unified, multi-slot or multi-slot-vmm)");
+                    "(expected unified, non-unified or stream)");
             }
             params.kv_cache_mode_explicit = true;
         }
