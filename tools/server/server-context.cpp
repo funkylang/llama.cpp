@@ -72,6 +72,10 @@ static bool ms_backing_init(
     // Each slot allocator needs one stream's worth of cells (n_ctx_seq), not the full pool
     // (n_seq_max * n_ctx_seq) - we create n_parallel separate allocators.
     const uint32_t cells_per_slot = llama_n_ctx_seq(ctx);
+    
+    fprintf(stderr, "multi-slot: [%s] creating %d slot allocator(s), %u cells each\n",
+           tag, n_parallel, cells_per_slot);
+    
     void * handle = llama_context_create_kv_allocator(ctx, cells_per_slot);
     if (!handle) {
         if (optional) {

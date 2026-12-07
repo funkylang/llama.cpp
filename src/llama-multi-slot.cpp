@@ -368,6 +368,9 @@ llama_multi_slot_kv_allocator::~llama_multi_slot_kv_allocator() {
 }
 
 bool llama_multi_slot_kv_allocator::alloc_initial() {
+    fprintf(stderr, "multi-slot-kv: allocating initial KV regions for %zu device(s):\n", devices_.size());
+    size_t total_bytes = 0;
+    
     for (auto & [buft, dev_state] : devices_) {
         if (!dev_state.buffer) {
             // Create a buffer instance with the device-specific config
@@ -382,8 +385,18 @@ bool llama_multi_slot_kv_allocator::alloc_initial() {
                        ggml_backend_buft_name(buft));
                 return false;
             }
+            
+            const size_t bytes = dev_state.buffer->bytes_allocated();
+            total_bytes += bytes;
+            fprintf(stderr, "multi-slot-kv:   %s: %u cells, %.2f MiB\n",
+                   ggml_backend_buft_name(buft),
+                   dev_state.buffer->cells_allocated(),
+                   (double)bytes / (1024.0 * 1024.0));
         }
     }
+    
+    fprintf(stderr, "multi-slot-kv: total allocation for this allocator: %.2f MiB\n",
+           (double)total_bytes / (1024.0 * 1024.0));
     return true;
 }
 
