@@ -144,6 +144,9 @@ ggml_backend_buffer_t llama_memory_bufs::emplace_external(ggml_context_ptr ctx, 
         }
     }
     
+    // initialize the buffer to avoid NaNs in the padding (matches emplace behavior)
+    ggml_backend_buffer_clear(external_buf, 0);
+    
     // Store the ggml context so its tensor metadata stays alive (the buffer is owned by the
     // allocator, but the context holds the tensor structs we index into). Record the device
     // type so consumers can map each ctx's rows to their allocator region on resize.
