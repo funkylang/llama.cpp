@@ -95,6 +95,13 @@ struct llama_context {
     // sched_reserve() the graphs rebind to the new memory's tensors.
     void set_active_memory(llama_memory_t mem);
 
+    // fork multi-slot: drop this context's currently-active memory and its owned internal KV
+    // pool, leaving memory empty (like realloc's free half). The owning deleter of the
+    // displaced internal pool runs, so its device buffers are released; external (non-owning)
+    // memories set via set_active_memory() are not double-freed. Used to free the kv-fit /
+    // ctor measurement pool before external slot pools are created lazily on demand.
+    void release_active_memory();
+
     // drop every cached graph result and mark the scheduler for re-reservation:
     // cached graphs hold KV views that snapshot the tensor data pointers at build
     // time, so they must be rebuilt whenever those pointers move (memory swap or
@@ -375,6 +382,12 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+
+    // fork multi-slot: per-device KV bytes-per-cell, captured from this context's own memory
+    // layout at construction (while its internal pool is alive). Intrinsic to model+cparams —
+    // independent of pool size / kv-fit — so it persists after the internal pool is freed and
+    // lets kv_alloc_configs() size external allocators with no live memory (realloc-NULL style).
+    std::map<ggml_backend_buffer_type_t, uint64_t> kv_bytes_per_cell;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

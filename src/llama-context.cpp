@@ -573,6 +573,25 @@ llama_context::llama_context(
         };
 
         memory = llama_memory_ptr(model.create_memory(params_mem, cparams), [](llama_memory_i * p) { delete p; });
+
+        // fork multi-slot: persist per-device KV bytes-per-cell while the internal pool is
+        // still alive. It is intrinsic to model+cparams (independent of pool size / kv-fit),
+        // so kv_alloc_configs() can size external slot allocators from it later even after this
+        // pool is released — that is what makes on-demand/realloc-NULL pool creation possible.
+        {
+            const uint64_t kv_cells = cparams.kv_unified ?
+                (init_params.n_kv_cache > 0 ? GGML_PAD(init_params.n_kv_cache, 256u) : cparams.n_ctx_seq) :
+                uint64_t(cparams.n_seq_max) * cparams.n_ctx_seq;
+
+            if (kv_cells != 0) {
+                for (const auto & [buft, bytes] : memory->kv_breakdown()) {
+                    if (bytes == 0) {
+                        continue;
+                    }
+                    kv_bytes_per_cell[buft] = bytes / kv_cells;
+                }
+            }
+        }
     }
 
     llama_ctx_dbg_vram("after create_memory");
@@ -1086,6 +1105,17 @@ void llama_context::set_active_memory(llama_memory_t mem) {
     invalidate_graph_caches();
 }
 
+void llama_context::release_active_memory() {
+    // Drop the active memory so its owning deleter frees the internal KV pool on-device.
+    // Leaves `memory` empty: external slot memories are later set via set_active_memory(),
+    // which takes over this same member non-owningly, so nothing here double-frees them.
+    // Cached graphs reference the pool we're about to free, so they must go with it; they
+    // rebuild on demand once a new active memory is bound and a prompt is processed.
+    memory = llama_memory_ptr(nullptr, [](llama_memory_i *) {});
+
+    invalidate_graph_caches();
+}
+
 // fork multi-slot: build an additional memory that is dimensionally identical to this
 // context's own memory, but whose KV buffers come from the given external allocator.
 // Mirrors the constructor's params_mem construction (reading KV config from init_params)
@@ -1146,21 +1176,22 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
     // the layout exactly with no on-demand growth needed. Used by multi-slot test mode.
     const uint32_t cells_to_use = (initial_cells == 0) ? (uint32_t)kv_cells : initial_cells;
 
-    if (!memory || kv_cells == 0 || cells_to_use == 0) {
+    if (kv_cells == 0 || cells_to_use == 0) {
         return configs;
     }
 
-    // The context's own memory already reflects this exact KV layout, so read its per-device
-    // KV breakdown to derive bytes-per-cell (no heuristics). Every secondary memory created for
-    // multi-slot mode uses the same model + cparams and thus an identical layout, so these
-    // values size the external allocators correctly for those memories too. kv_breakdown()
-    // excludes non-KV components (recurrent state) that never use the external allocator.
-    for (const auto & [buft, bytes] : memory->kv_breakdown()) {
-        if (bytes == 0) {
+    // Read the per-device bytes-per-cell from the persisted kv_bytes_per_cell map (captured in
+    // the ctor while the internal pool was alive). This is what makes on-demand / realloc-NULL
+    // allocation work: external slot allocators can be sized after the context's own memory has
+    // been released (memory == null), so multi-slot pools need never coexist with the pool they
+    // replace. kv_breakdown()/kv_cells are intrinsic to model+cparams and identical for every
+    // secondary memory built from this context, so these values apply to those too.
+    for (const auto & [buft, bytes_per_cell] : kv_bytes_per_cell) {
+        if (bytes_per_cell == 0) {
             continue;
         }
         llama_multi_slot_kv_device_config cfg;
-        cfg.bytes_per_cell = bytes / kv_cells;
+        cfg.bytes_per_cell = bytes_per_cell;
         cfg.initial_cells  = cells_to_use;
         configs[buft]      = cfg;
     }
@@ -5309,6 +5340,14 @@ void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t ini
 
 void llama_kv_allocator_free(void * alloc) {
     delete static_cast<llama_multi_slot_kv_allocator *>(alloc);
+}
+
+void llama_context_release_internal_kv(llama_context * ctx) {
+    if (!ctx || !ctx->get_memory()) {
+        return; // nothing active to release
+    }
+
+    ctx->release_active_memory();
 }
 
 #ifdef __cplusplus

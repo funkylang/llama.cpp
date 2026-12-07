@@ -56,65 +56,91 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // reverse order: memories first, then allocators). With optional=true, a context without
 // an independent KV cache (e.g. shared-memory MTP reading the target's KV) is skipped
 // instead of failing.
-static bool ms_backing_init(
-        llama_context * ctx,
-        int n_parallel,
-        const char * tag,
-        bool optional,
-        std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> & allocators,
-        std::vector<llama_memory_t> & slot_memories) {
-    if (!ctx) {
-        return true;
-    }
+// Multi-slot mode support. Plain data describing the per-slot external KV backing; kept at
+// file scope so the lazy-creation helper (below) can reference it before server_context_impl.
+// When kv_cache_mode == MULTI_SLOT, each slot gets its own allocator + memory, created lazily
+// on first use (ms_ensure_slot_backing) and switched per prompt in lockstep for both contexts.
+struct multi_slot_state {
+    bool enabled = false;
 
-    // Probe the context's KV layout first: the factory sizes from the context's own
-    // memory breakdown, so a nullptr answer means there is no independent KV to back.
-    // Each slot allocator needs one stream's worth of cells (n_ctx_seq), not the full pool
-    // (n_seq_max * n_ctx_seq) - we create n_parallel separate allocators.
-    const uint32_t cells_per_slot = llama_n_ctx_seq(ctx);
-    
-    fprintf(stderr, "multi-slot: [%s] creating %d slot allocator(s), %u cells each\n",
-           tag, n_parallel, cells_per_slot);
-    
-    void * handle = llama_context_create_kv_allocator(ctx, cells_per_slot);
-    if (!handle) {
-        if (optional) {
-            SRV_INF("multi-slot: [%s] context has no independent KV cache - skipping per-slot backing\n", tag);
-            return true;
-        }
+    // Per-device allocators (one per buffer type/GPU)
+    std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> allocators;
 
-        SRV_ERR("multi-slot: failed to create KV allocator [%s]\n", tag);
-        return false;
-    }
+    // Per-slot memories (one per server_slot), using public API type
+    std::vector<llama_memory_t> slot_memories;
 
-    for (int i = 0; i < n_parallel; i++) {
-        if (i > 0) {
-            handle = llama_context_create_kv_allocator(ctx, cells_per_slot);
-            if (!handle) {
-                SRV_ERR("multi-slot: failed to create KV allocator [%s] for slot %d\n", tag, i);
-                return false;
-            }
-        }
+    // MTP (draft) context backing — same shape as above, created via the same common
+    // helper so the draft/MTP context is relocated per prompt too.
+    std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> allocators_dft;
+    std::vector<llama_memory_t> slot_memories_dft;
 
-        auto alloc = std::unique_ptr<llama_multi_slot_kv_allocator>(
-                static_cast<llama_multi_slot_kv_allocator *>(handle));
+    // TEST VERSION: counts completion requests; the 2nd one triggers a KV pure move
+    // (relocation to a fresh same-size buffer) to validate the pointer-update path.
+    int32_t n_completions = 0;
 
-        SRV_INF("multi-slot: [%s] slot %d allocator initialized (%u cells, ~%.0f MiB total)\n",
-                tag, i, alloc->cells_allocated(), (double)alloc->total_bytes() / (1024.0 * 1024.0));
+    // Current active slot index (for tracking which memory is bound)
+    int32_t active_slot = -1;
 
-        allocators.push_back(std::move(alloc));
-    }
+    // Sticky scheduler: lock onto a slot and keep serving it (prefill + generation)
+    // until its generation stops for any reason, then pick the next slot with pending
+    // work. Multi-slot mode never mixes slots in one llama_process — each round builds
+    // the batch for the focused slot only (see pre_decode / update_slots).
+    int32_t sched_current = -1;   // locked slot, or -1 when none
+};
 
-    slot_memories.resize(n_parallel, nullptr);
-    for (int i = 0; i < n_parallel; i++) {
-        slot_memories[i] = llama_memory_create_with_alloc(ctx, allocators[i].get());
-        if (!slot_memories[i]) {
-            SRV_ERR("multi-slot: failed to create KV memory [%s] for slot %d\n", tag, i);
+// Multi-slot mode: create the KV backing (one allocator + one memory) for a single slot,
+// lazily on its first assignment. Backs both the main and the draft/MTP context in lockstep so
+// their pools move together per prompt. The allocators are sized from each context's persisted
+// bytes-per-cell (independent of any live pool — realloc-NULL style), so they can be created
+// after the internal measurement pool has been released. `ms` vectors must already be resized;
+// a non-null slot_memories[i] means that slot is already backed (nothing to do).
+static bool ms_ensure_slot_backing(
+        llama_context * ctx_tgt,
+        llama_context * ctx_dft,
+                    int i_slot,
+                multi_slot_state & ms) {
+    // main context backing
+    if (!ms.slot_memories[i_slot]) {
+        void * handle = llama_context_create_kv_allocator(ctx_tgt, llama_n_ctx_seq(ctx_tgt));
+        if (!handle) {
+            SRV_ERR("multi-slot: failed to create KV allocator for slot %d\n", i_slot);
             return false;
         }
 
-        SRV_INF("multi-slot: [%s] slot %d memory ready (%u cells)\n",
-                tag, i, allocators[i]->cells_allocated());
+        ms.allocators[i_slot].reset(static_cast<llama_multi_slot_kv_allocator *>(handle));
+
+        ms.slot_memories[i_slot] = llama_memory_create_with_alloc(ctx_tgt, ms.allocators[i_slot].get());
+        if (!ms.slot_memories[i_slot]) {
+            SRV_ERR("multi-slot: failed to create KV memory for slot %d\n", i_slot);
+            ms.allocators[i_slot].reset();
+            return false;
+        }
+
+        SRV_INF("multi-slot: slot %d main backing created lazily (%u cells, ~%.0f MiB)\n",
+                i_slot, ms.allocators[i_slot]->cells_allocated(),
+                (double)ms.allocators[i_slot]->total_bytes() / (1024.0 * 1024.0));
+    }
+
+    // draft/MTP context backing (lockstep; skipped when there is no independent draft KV)
+    if (ctx_dft && i_slot < (int32_t)ms.slot_memories_dft.size() && !ms.slot_memories_dft[i_slot]) {
+        void * handle = llama_context_create_kv_allocator(ctx_dft, llama_n_ctx_seq(ctx_dft));
+        if (!handle) {
+            SRV_INF("multi-slot: draft has no independent KV cache for slot %d - skipping\n", i_slot);
+            return true;
+        }
+
+        ms.allocators_dft[i_slot].reset(static_cast<llama_multi_slot_kv_allocator *>(handle));
+
+        ms.slot_memories_dft[i_slot] = llama_memory_create_with_alloc(ctx_dft, ms.allocators_dft[i_slot].get());
+        if (!ms.slot_memories_dft[i_slot]) {
+            SRV_ERR("multi-slot: failed to create draft KV memory for slot %d\n", i_slot);
+            ms.allocators_dft[i_slot].reset();
+            return false;
+        }
+
+        SRV_INF("multi-slot: slot %d draft backing created lazily (%u cells, ~%.0f MiB)\n",
+                i_slot, ms.allocators_dft[i_slot]->cells_allocated(),
+                (double)ms.allocators_dft[i_slot]->total_bytes() / (1024.0 * 1024.0));
     }
 
     return true;
@@ -1218,36 +1244,7 @@ private:
     // slot coordination table: row lifecycle tracking + close->STOP routing (Phase 1)
     std::unique_ptr<server_slot_table> slot_table;
 
-    // Multi-slot mode support
-    // When kv_cache_mode == MULTI_SLOT, we use external allocators for KV caches
-    struct multi_slot_state {
-        bool enabled = false;
-        
-        // Per-device allocators (one per buffer type/GPU)
-        std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> allocators;
-        
-        // Per-slot memories (one per server_slot), using public API type
-        std::vector<llama_memory_t> slot_memories;
-
-        // MTP (draft) context backing — same shape as above, created via the same common
-        // helper so the draft/MTP context is relocated per prompt too.
-        std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> allocators_dft;
-        std::vector<llama_memory_t> slot_memories_dft;
-
-        // TEST VERSION: counts completion requests; the 2nd one triggers a KV pure move
-        // (relocation to a fresh same-size buffer) to validate the pointer-update path.
-        int32_t n_completions = 0;
-        
-        // Current active slot index (for tracking which memory is bound)
-        int32_t active_slot = -1;
-
-        // Sticky scheduler: lock onto a slot and keep serving it (prefill + generation)
-        // until its generation stops for any reason, then pick the next slot with pending
-        // work. Multi-slot mode never mixes slots in one llama_process — each round builds
-        // the batch for the focused slot only (see pre_decode / update_slots).
-        int32_t sched_current = -1;   // locked slot, or -1 when none
-    };
-    
+        // Multi-slot mode support (the multi_slot_state struct is defined at file scope above)
     multi_slot_state ms;
 
     std::string model_name; // name of the loaded model, to be used by API
@@ -1674,17 +1671,26 @@ private:
             params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM) {
             
             ms.enabled = true;
-            SRV_INF("%s", "multi-slot mode enabled, initializing allocators...\n");
+            SRV_INF("%s", "multi-slot mode enabled\n");
 
-            // PER-PROMPT BUFFER MANAGEMENT: allocators start at the FULL pool size
-            // (initial_cells == 0 -> context's own cell count). On each new completion
-            // request (#2+) the slot's KV pool is relocated to a fresh same-size buffer
-            // and the old region is freed (see the sequential decode path). The common
-            // helper serves both contexts so their per-slot pools move in lockstep.
-            if (!ms_backing_init(ctx_tgt, params_base.n_parallel, "main", false, ms.allocators, ms.slot_memories) ||
-                !ms_backing_init(ctx_dft, params_base.n_parallel, "mtp",  true,  ms.allocators_dft, ms.slot_memories_dft)) {
-                return false;
+            // Release the internal (kv-fit / ctor) measurement pools first, so VRAM holds only
+            // the model weights until real prompts arrive. Per-slot external pools are created
+            // lazily on each slot's first assignment (ms_ensure_slot_backing), sized from the
+            // bytes-per-cell persisted in each context — never coexisting with these pools.
+            llama_context_release_internal_kv(ctx_tgt);
+            if (ctx_dft) {
+                llama_context_release_internal_kv(ctx_dft);
             }
+
+            // Reserve the per-slot backing vectors (filled lazily): one allocator + one memory
+            // per slot for the main context, same shape for the draft/MTP context.
+            ms.allocators.resize(params_base.n_parallel);
+            ms.slot_memories.assign(params_base.n_parallel, nullptr);
+            ms.allocators_dft.resize(params_base.n_parallel);
+            ms.slot_memories_dft.assign(params_base.n_parallel, nullptr);
+
+            SRV_INF("multi-slot: internal pools released; %d slot backing(s) deferred until first use\n",
+                    params_base.n_parallel);
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -3971,6 +3977,15 @@ private:
         // focused slot's KV, not the previous round's. Only on change — consecutive rounds on
         // the same slot keep it.
         if (ms.enabled && ms.sched_current >= 0 && ms.sched_current != ms.active_slot) {
+            // Lazily create this slot's KV backing on its first assignment: allocator + memory
+            // from the context's persisted bytes-per-cell, main and draft in lockstep. The
+            // internal measurement pools were released at init, so this is the only VRAM held.
+            if (!ms_ensure_slot_backing(ctx_tgt, ctx_dft, ms.sched_current, ms)) {
+                SRV_ERR("multi-slot: failed to back slot %d\n", ms.sched_current);
+                abort_all_slots("multi-slot: failed to back slot " + std::to_string(ms.sched_current));
+                return;
+            }
+
             llama_context_set_active_memory(ctx_tgt, ms.slot_memories[ms.sched_current]);
 
             // The server batch captured the context's memory pointer at construction time and

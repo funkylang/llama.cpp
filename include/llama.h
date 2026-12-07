@@ -650,6 +650,17 @@ extern "C" {
     // Free an allocator created by llama_context_create_kv_allocator. Must be called after all
     // memories that use it have been freed (their KV tensors point into the allocator's buffers).
     LLAMA_API void               llama_kv_allocator_free(void * alloc);
+
+    // Multi-slot KV cache management
+    // Release this context's currently-active memory and its owned internal KV pool, leaving
+    // the context with no active memory. The internal pool (created at construction / used for
+    // kv-fit measurement) is freed on-device; the per-device bytes-per-cell needed to build
+    // replacement external allocators is persisted separately and survives this release. Use
+    // before lazily creating external slot pools so the two never coexist in VRAM. Cached
+    // graphs are invalidated; they rebuild on demand once a new memory is set via
+    // llama_context_set_active_memory. A no-op if there is no active memory.
+    LLAMA_API void               llama_context_release_internal_kv(struct llama_context * ctx);
+
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
