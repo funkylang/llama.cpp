@@ -69,7 +69,10 @@ static bool ms_backing_init(
 
     // Probe the context's KV layout first: the factory sizes from the context's own
     // memory breakdown, so a nullptr answer means there is no independent KV to back.
-    void * handle = llama_context_create_kv_allocator(ctx, 0);
+    // Each slot allocator needs one stream's worth of cells (n_ctx_seq), not the full pool
+    // (n_seq_max * n_ctx_seq) - we create n_parallel separate allocators.
+    const uint32_t cells_per_slot = llama_n_ctx_seq(ctx);
+    void * handle = llama_context_create_kv_allocator(ctx, cells_per_slot);
     if (!handle) {
         if (optional) {
             SRV_INF("multi-slot: [%s] context has no independent KV cache - skipping per-slot backing\n", tag);
@@ -82,7 +85,7 @@ static bool ms_backing_init(
 
     for (int i = 0; i < n_parallel; i++) {
         if (i > 0) {
-            handle = llama_context_create_kv_allocator(ctx, 0);
+            handle = llama_context_create_kv_allocator(ctx, cells_per_slot);
             if (!handle) {
                 SRV_ERR("multi-slot: failed to create KV allocator [%s] for slot %d\n", tag, i);
                 return false;
