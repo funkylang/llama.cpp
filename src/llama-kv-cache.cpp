@@ -1540,15 +1540,31 @@ bool llama_kv_cache::pure_move_kv() {
             }
         }
 
-        // ONE contiguous copy of the whole device region (layout identical between old and new).
-        if (!kv_alloc_->copy_range(buft,
-                                   kv_alloc_->base_new(buft),
-                                   kv_alloc_->base_old(buft),
-                                   region_bytes)) {
-            LLAMA_LOG_ERROR("%s: kv_pure_move() failed to copy KV region (%llu bytes)\n", __func__,
-                           (unsigned long long)region_bytes);
+        // Tensor-by-tensor migration (identical layout between old and new): zero the whole
+        // new region first (covers padding gaps + tail — nothing may hold stale bytes), then
+        // copy each storage tensor's exact extent from its old position to its re-placed one.
+        if (!kv_alloc_->clear_range(buft, kv_alloc_->base_new(buft), region_bytes)) {
+            LLAMA_LOG_ERROR("%s: kv_pure_move() failed to clear new KV region (%llu bytes)\n",
+                           ggml_backend_buft_name(buft), (unsigned long long)region_bytes);
             all_ok = false;
         }
+
+        uint64_t copied_bytes = 0;
+        for (size_t i = 0; i < storages.size(); ++i) {
+            const size_t nbytes = ggml_nbytes(storages[i]);
+            if (!kv_alloc_->copy_range(buft,
+                                       static_cast<char *>(storages[i]->data),
+                                       old_data_ptrs[i],
+                                       nbytes)) {
+                LLAMA_LOG_ERROR("%s: kv_pure_move() failed to copy tensor '%s' (%llu bytes)\n",
+                               ggml_backend_buft_name(buft), storages[i]->name, (unsigned long long)nbytes);
+                all_ok = false;
+            }
+            copied_bytes += nbytes;
+        }
+        LLAMA_LOG_ERROR("[KV-MOVE] device=%s: %zu tensors, %llu/%llu bytes copied\n",
+                        ggml_backend_buft_name(buft), storages.size(),
+                        (unsigned long long)copied_bytes, (unsigned long long)region_bytes);
 
         // Update stream views so their data pointers follow the moved storage tensors
         // (identical code path as resize_kv - no size change, offsets unchanged).
