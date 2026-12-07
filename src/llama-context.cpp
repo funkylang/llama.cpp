@@ -1186,6 +1186,23 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
     // been released (memory == null), so stream pools need never coexist with the pool they
     // replace. kv_breakdown()/kv_cells are intrinsic to model+cparams and identical for every
     // secondary memory built from this context, so these values apply to those too.
+    // Resolve each device's backend from the scheduler so the allocator can run async
+    // parallel KV migration on each backend's own stream (one per GPU).
+    std::map<ggml_backend_buffer_type_t, ggml_backend_t> buft_to_backend;
+    if (auto * sched = get_sched()) {
+        const int n_backends = ggml_backend_sched_get_n_backends(sched);
+        for (int i = 0; i < n_backends; ++i) {
+            ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+            if (!b) {
+                continue;
+            }
+            ggml_backend_buffer_type_t bt = ggml_backend_sched_get_buffer_type(sched, b);
+            if (bt && !buft_to_backend.count(bt)) {
+                buft_to_backend[bt] = b;
+            }
+        }
+    }
+
     for (const auto & [buft, bytes_per_cell] : kv_bytes_per_cell) {
         if (bytes_per_cell == 0) {
             continue;
@@ -1193,6 +1210,7 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
         llama_stream_pool_device_config cfg;
         cfg.bytes_per_cell = bytes_per_cell;
         cfg.initial_cells  = cells_to_use;
+        cfg.backend        = buft_to_backend.count(buft) ? buft_to_backend[buft] : nullptr;
         configs[buft]      = cfg;
     }
 

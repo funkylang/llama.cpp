@@ -536,6 +536,96 @@ bool llama_stream_pool_allocator::clear_range(
     return it->second.buffer->clear_range(buf, base_addr, n_bytes);
 }
 
+bool llama_stream_pool_allocator::parallel_copy(
+        const std::vector<llama_stream_pool_copy_op> & copy_ops,
+        const std::vector<llama_stream_pool_clear_op> & clear_ops) {
+    if (copy_ops.empty() && clear_ops.empty()) {
+        return true;
+    }
+
+    // Validate EVERY op before submitting anything: a false return must mean
+    // "nothing was enqueued", so the caller can safely roll back tensor placement.
+    // A staged replacement must be pending on each op's device — otherwise dst would alias src.
+    for (const auto & op : copy_ops) {
+        auto it = devices_.find(op.buft);
+        if (it == devices_.end() || !it->second.buffer || !op.n_bytes ||
+            !it->second.buffer->has_staged()) {
+            fprintf(stderr, "stream-pool-kv: parallel_copy: invalid op on %s\n",
+                   ggml_backend_buft_name(op.buft));
+            return false;
+        }
+    }
+
+    temp_ctx ctx;
+
+    // Phase 1 — submit everything, no syncs. Each GPU backend runs on its own stream, so all
+    // devices migrate concurrently; the calls only queue work and return. Copy ops and clear
+    // ops touch disjoint byte ranges of each device's new region, so their order per stream
+    // is irrelevant — only the final synchronization below matters.
+    std::vector<ggml_backend_t> async_backends;
+    bool ok = true;
+
+    auto enqueue_async = [&](ggml_backend_t backend) {
+        if (std::find(async_backends.begin(), async_backends.end(), backend) == async_backends.end()) {
+            async_backends.push_back(backend);
+        }
+    };
+
+    for (const auto & op : clear_ops) {
+        auto it = devices_.find(op.buft);
+        if (it == devices_.end() || !it->second.buffer || !op.n_bytes ||
+            !it->second.buffer->has_staged()) {
+            fprintf(stderr, "stream-pool-kv: parallel_copy: invalid clear op on %s\n",
+                   ggml_backend_buft_name(op.buft));
+            return false;
+        }
+
+        ggml_backend_buffer_t buf_new = it->second.buffer->staged_buffer();
+        if (!is_cpu_buft(op.buft) && it->second.config.backend) {
+            // GPU: async zero-fill on the backend's own stream — no synchronization here.
+            ggml_tensor * t = wrap_region(ctx.c, buf_new, op.base, op.n_bytes);
+            std::vector<float> zeros(op.n_bytes / 4, 0.0f);
+            ggml_backend_tensor_set(t, zeros.data(), 0, op.n_bytes);
+            enqueue_async(it->second.config.backend);
+        } else {
+            // CPU or unconfigured backend: synchronous zero-fill for this op.
+            std::memset(op.base, 0, op.n_bytes);
+        }
+    }
+
+    for (const auto & op : copy_ops) {
+        auto it = devices_.find(op.buft);
+        ggml_backend_buffer_t buf_new = it->second.buffer->staged_buffer();
+        ggml_backend_buffer_t buf_old = it->second.buffer->buffer();
+
+        if (!is_cpu_buft(op.buft) && it->second.config.backend) {
+            // GPU: async on the backend's own stream — no synchronization here.
+            ggml_tensor * dst_t = wrap_region(ctx.c, buf_new, op.dst_base, op.n_bytes);
+            ggml_tensor * src_t = wrap_region(ctx.c, buf_old, const_cast<void *>(op.src_base), op.n_bytes);
+            ggml_backend_tensor_copy_async(it->second.config.backend,
+                                           it->second.config.backend,
+                                           src_t, dst_t);
+            enqueue_async(it->second.config.backend);
+        } else {
+            // CPU or unconfigured backend: synchronous copy for this op.
+            if (!it->second.buffer->copy_range(buf_new, op.dst_base, buf_old, op.src_base, op.n_bytes)) {
+                fprintf(stderr, "stream-pool-kv: parallel_copy sync copy failed on %s (%llu bytes)\n",
+                       ggml_backend_buft_name(op.buft), (unsigned long long)op.n_bytes);
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    // Phase 2 — ALWAYS synchronize every affected backend before returning (even on failure):
+    // in-flight async work must finish before the caller is allowed to free the staged buffers.
+    for (ggml_backend_t b : async_backends) {
+        ggml_backend_synchronize(b);
+    }
+
+    return ok;
+}
+
 bool llama_stream_pool_allocator::stage_commit() {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {

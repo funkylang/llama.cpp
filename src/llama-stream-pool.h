@@ -159,6 +159,26 @@ struct llama_stream_pool_device_config {
     
     // initial allocation in cells (rounded up to alloc_multiple_cells)
     uint32_t initial_cells = 8192;
+
+    // the device's backend — enables async parallel migration on the backend's own stream.
+    // When null, the allocator falls back to synchronous per-op copies for this device.
+    ggml_backend_t backend = nullptr;
+};
+
+// One region copy within a parallel migration batch.
+struct llama_stream_pool_copy_op {
+    ggml_backend_buffer_type_t buft;
+    void * dst_base;       // into this device's staged (new) buffer
+    const void * src_base; // into this device's live (old) buffer
+    uint64_t n_bytes;
+};
+
+// One gap zero within a parallel migration batch: clears the alignment padding between
+// copied extents so no uninitialized bytes survive in the new region.
+struct llama_stream_pool_clear_op {
+    ggml_backend_buffer_type_t buft;
+    void * base;           // into this device's staged (new) buffer
+    uint64_t n_bytes;
 };
 
 class llama_stream_pool_allocator {
@@ -199,6 +219,15 @@ public:
     // Stage a larger allocation on every device (both old+new buffers stay live). True on success
     // (or already large enough). Consumer checks has_staged(buft) to see if a stage is pending.
     bool     stage_grow(uint32_t cells);
+
+    // Enqueue ALL ops asynchronously on each device's backend stream — no syncs in between, so
+    // every device migrates concurrently (each backend runs on its own stream). Synchronizes
+    // each affected backend exactly once at the end. Copy ops move data old->new; clear ops
+    // zero the gaps the copies do not cover (alignment padding). Requires a staged replacement
+    // to be pending on every op's device. Returns false if any submission failed; ops for
+    // devices without a configured backend run synchronously.
+    bool parallel_copy(const std::vector<llama_stream_pool_copy_op> & copy_ops,
+                       const std::vector<llama_stream_pool_clear_op> & clear_ops);
     // Stage same-size replacement buffers on every device (pure-move diagnostic, no grow).
     bool     stage_move();
     bool     has_staged(ggml_backend_buffer_type_t buft) const;
