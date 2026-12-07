@@ -1514,57 +1514,96 @@ bool llama_kv_cache::pure_move_kv() {
         // Size of the whole region on this device - the single contiguous copy length.
         const uint64_t region_bytes = kv_alloc_->bytes_allocated(buft);
 
-        // Collect base storage tensors (K/V rows per layer) and their old data pointers, exactly
+        // Collect base storage tensors (K/V rows per layer) and their old placement, exactly
         // as resize_kv() does - the re-placement below follows the same mechanism.
+        // The saved (buffer, data) pairs restore any tensor if this device's migration fails
+        // partway (a failure aborts the whole move, and nothing may keep pointing into the
+        // staged buffers that stage_abort() is about to free).
         std::vector<ggml_tensor *> storages;
         std::vector<char *>        old_data_ptrs;
+        std::vector<ggml_backend_buffer_t> old_bufs;
 
         for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
              t = ggml_get_next_tensor(ctx.get(), t)) {
             if (t->view_src == nullptr && ggml_nelements(t) > 0) {
                 storages.push_back(t);
                 old_data_ptrs.push_back(static_cast<char *>(t->data));
+                old_bufs.push_back(t->buffer);
             }
         }
+
+        auto restore = [&]() {
+            for (size_t i = 0; i < storages.size(); ++i) {
+                storages[i]->buffer = old_bufs[i];
+                storages[i]->data   = old_data_ptrs[i];
+            }
+        };
 
         // Re-place each storage tensor in the NEW buffer via ggml_tallocr_alloc: identical layout
         // means identical offsets, but tallocr is the source of truth for padded placement (and
         // it requires the tensors to be detached first).
         struct ggml_tallocr tallocr = ggml_tallocr_new(new_buf);
+        bool placed_ok = true;
         for (ggml_tensor * t : storages) {
             t->buffer = nullptr;
             t->data   = nullptr;  // old_data_ptrs[] already captured the source bytes
             if (ggml_tallocr_alloc(&tallocr, t) != GGML_STATUS_SUCCESS) {
                 LLAMA_LOG_ERROR("%s: kv_pure_move() failed to place KV tensor in new buffer\n", __func__);
-                all_ok = false;
+                placed_ok = false;
             }
+        }
+        if (!placed_ok) {
+            restore();
+            all_ok = false;
+            continue;
         }
 
         // Tensor-by-tensor migration (identical layout between old and new): zero the whole
         // new region first (covers padding gaps + tail — nothing may hold stale bytes), then
         // copy each storage tensor's exact extent from its old position to its re-placed one.
-        if (!kv_alloc_->clear_range(buft, kv_alloc_->base_new(buft), region_bytes)) {
-            LLAMA_LOG_ERROR("%s: kv_pure_move() failed to clear new KV region (%llu bytes)\n",
-                           ggml_backend_buft_name(buft), (unsigned long long)region_bytes);
-            all_ok = false;
+        bool migrated = kv_alloc_->clear_range(buft, kv_alloc_->base_new(buft), region_bytes);
+        uint64_t copied_bytes = 0;
+        if (migrated) {
+            for (size_t i = 0; i < storages.size(); ++i) {
+                const size_t nbytes = ggml_nbytes(storages[i]);
+                if (!kv_alloc_->copy_range(buft,
+                                           static_cast<char *>(storages[i]->data),
+                                           old_data_ptrs[i],
+                                           nbytes)) {
+                    LLAMA_LOG_ERROR("%s: kv_pure_move() failed to copy tensor '%s' (%llu bytes)\n",
+                                   ggml_backend_buft_name(buft), storages[i]->name, (unsigned long long)nbytes);
+                    migrated = false;
+                    break;
+                }
+                copied_bytes += nbytes;
+            }
         }
 
-        uint64_t copied_bytes = 0;
-        for (size_t i = 0; i < storages.size(); ++i) {
-            const size_t nbytes = ggml_nbytes(storages[i]);
+        if (migrated) {
+            LLAMA_LOG_ERROR("[KV-MOVE] device=%s: %zu tensors, %llu/%llu bytes copied\n",
+                            ggml_backend_buft_name(buft), storages.size(),
+                            (unsigned long long)copied_bytes, (unsigned long long)region_bytes);
+        } else {
+            // Fallback: single contiguous copy of the whole region (proven path). It covers
+            // every byte — old layout and new layout are identical in size, so this overwrites
+            // any partial tensor work and restores exactly what the pre-relocation state was.
+            LLAMA_LOG_ERROR("[KV-MOVE] device=%s: tensor-by-tensor FAILED - falling back to single contiguous copy\n",
+                            ggml_backend_buft_name(buft));
             if (!kv_alloc_->copy_range(buft,
-                                       static_cast<char *>(storages[i]->data),
-                                       old_data_ptrs[i],
-                                       nbytes)) {
-                LLAMA_LOG_ERROR("%s: kv_pure_move() failed to copy tensor '%s' (%llu bytes)\n",
-                               ggml_backend_buft_name(buft), storages[i]->name, (unsigned long long)nbytes);
+                                       kv_alloc_->base_new(buft),
+                                       kv_alloc_->base_old(buft),
+                                       region_bytes)) {
+                LLAMA_LOG_ERROR("%s: kv_pure_move() fallback contiguous copy failed (%llu bytes)\n",
+                               ggml_backend_buft_name(buft), (unsigned long long)region_bytes);
                 all_ok = false;
+            } else {
+                LLAMA_LOG_ERROR("[KV-MOVE] device=%s: contiguous fallback OK, %llu bytes\n",
+                                ggml_backend_buft_name(buft), (unsigned long long)region_bytes);
             }
-            copied_bytes += nbytes;
         }
-        LLAMA_LOG_ERROR("[KV-MOVE] device=%s: %zu tensors, %llu/%llu bytes copied\n",
-                        ggml_backend_buft_name(buft), storages.size(),
-                        (unsigned long long)copied_bytes, (unsigned long long)region_bytes);
+        if (!all_ok) {
+            continue;
+        }
 
         // Update stream views so their data pointers follow the moved storage tensors
         // (identical code path as resize_kv - no size change, offsets unchanged).
