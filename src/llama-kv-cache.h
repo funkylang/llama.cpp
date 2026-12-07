@@ -117,8 +117,8 @@ public:
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
-        // optional external allocator for multi-slot mode (uses its buffers instead of allocating fresh)
-       class llama_multi_slot_kv_allocator * kv_alloc = nullptr);
+        // optional external allocator for stream mode (uses its buffers instead of allocating fresh)
+       class llama_stream_pool_allocator * kv_alloc = nullptr);
 
     ~llama_kv_cache() = default;
 
@@ -171,8 +171,8 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
-    // fork multi-slot: true when this cache's KV buffers were placed in an externally-owned
-    // buffer (llama_multi_slot_kv_allocator) instead of being allocated internally. The buffers
+    // fork stream: true when this cache's KV buffers were placed in an externally-owned
+    // buffer (llama_stream_pool_allocator) instead of being allocated internally. The buffers
     // are not in ctxs_bufs.bufs (not owned), so this is the way callers detect that path.
     bool uses_external_buffers() const { return ctxs_bufs.use_external_buffers; }
 
@@ -217,14 +217,14 @@ public:
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
-    // Dynamic KV cache resizing for multi-slot mode
+    // Dynamic KV cache resizing for stream mode
     // Grow or shrink the allocated capacity to accommodate n_cells tokens
     bool resize_kv(uint32_t n_cells);
 
     // Get current allocated capacity in cells (tokens) - same as get_size() but more explicit for dynamic resizing
     uint32_t get_allocated_cells() const;
 
-    // fork multi-slot: attempt growth if the cache is externally backed and needs more capacity
+    // fork stream: attempt growth if the cache is externally backed and needs more capacity
     bool kv_grow_if_needed(uint32_t n_cells) override {
         if (!uses_external_buffers()) {
             return false;
@@ -237,12 +237,12 @@ public:
         return resize_kv(n_cells);
     }
 
-    // fork multi-slot diagnostic: relocate all KV data into a FRESH same-size buffer and
+    // fork stream diagnostic: relocate all KV data into a FRESH same-size buffer and
     // re-point every tensor at identical offsets (no shape/stride change). Returns true if a
     // move happened. Used to isolate the byte-copy/move path from the resize logic.
     bool kv_pure_move() override { return pure_move_kv(); }
 
-    // fork multi-slot: perform the same-size KV buffer move (stages a fresh identical region,
+    // fork stream: perform the same-size KV buffer move (stages a fresh identical region,
     // copies it in one contiguous block per device, re-points all tensors). The old region is
     // retained by the allocator for canary inspection. See kv_pure_move().
     bool pure_move_kv();
@@ -364,8 +364,8 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
-    // external allocator for multi-slot mode (owns the KV buffers, we don't)
-    class llama_multi_slot_kv_allocator * kv_alloc_ = nullptr;
+    // external allocator for stream mode (owns the KV buffers, we don't)
+    class llama_stream_pool_allocator * kv_alloc_ = nullptr;
 
     // Dynamic resizing support: track current allocated capacity and bytes per cell
     uint32_t allocated_cells_ = 0;  // current allocation in cells

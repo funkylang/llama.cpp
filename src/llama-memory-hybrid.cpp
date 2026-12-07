@@ -30,7 +30,7 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-       class llama_multi_slot_kv_allocator * kv_alloc) :
+       class llama_stream_pool_allocator * kv_alloc) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,

@@ -2588,15 +2588,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     if (ex == LLAMA_EXAMPLE_SERVER) {
         // this is to make sure this option appears in the server-specific section of the help message
         add_opt(common_arg(
-            {"-np", "--parallel"}, "N",
-            string_format("number of server slots (default: %d, -1 = auto)", params.n_parallel),
+            {"--n-gpu-streams"}, "N",
+            string_format("number of GPU streams — sequences with their own KV pool in stream mode (server slots; default: %d, -1 = auto)", params.n_parallel),
             [](common_params & params, int value) {
                 if (value == 0) {
-                    throw std::invalid_argument("error: invalid value for n_parallel\n");
+                    throw std::invalid_argument("error: invalid value for --n-gpu-streams\n");
                 }
                 params.n_parallel = value;
             }
-        ).set_env("LLAMA_ARG_N_PARALLEL").set_examples({LLAMA_EXAMPLE_SERVER}));
+        ).set_env("LLAMA_ARG_N_GPU_STREAMS").set_examples({LLAMA_EXAMPLE_SERVER}));
     } else {
         add_opt(common_arg(
             {"-np", "--parallel"}, "N",

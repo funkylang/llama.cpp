@@ -15,8 +15,8 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
-// Forward declaration for multi-slot KV allocator
-class llama_multi_slot_kv_allocator;
+// Forward declaration for stream KV allocator
+class llama_stream_pool_allocator;
 
 
 struct llama_memory_params {
@@ -37,8 +37,8 @@ struct llama_memory_params {
     // explicit physical KV cache size in tokens (unified mode only; 0 = derive from context params)
     uint32_t n_kv_cache;
 
-    // optional external allocator for multi-slot mode - when set, KV buffers are allocated by this allocator instead of internally
-    llama_multi_slot_kv_allocator * kv_alloc = nullptr;
+    // optional external allocator for stream mode - when set, KV buffers are allocated by this allocator instead of internally
+    llama_stream_pool_allocator * kv_alloc = nullptr;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -51,7 +51,7 @@ struct llama_memory_bufs {
     // returns the buffer, for logging
     ggml_backend_buffer_t emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name);
 
-    // For multi-slot mode: place tensors into an externally-provided buffer (from llama_multi_slot_kv_allocator)
+    // For stream mode: place tensors into an externally-provided buffer (from llama_stream_pool_allocator)
     // The buffer is NOT owned by this struct - it's managed externally
     // Returns the external buffer, for logging
     ggml_backend_buffer_t emplace_external(ggml_context_ptr ctx, ggml_backend_buffer_t external_buf);
@@ -71,7 +71,7 @@ struct llama_memory_bufs {
 
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
-    // fork multi-slot: when KV uses an external allocator buffer (emplace_external), the
+    // fork stream: when KV uses an external allocator buffer (emplace_external), the
     // ggml contexts are kept alive HERE (not in bufs, whose buffer the caller doesn't own).
     // Without this the context unique_ptrs would be destroyed, dangling every KV tensor.
     // Each entry records its device type so consumers can map rows to their allocator region.
@@ -79,7 +79,7 @@ struct llama_memory_bufs {
 
     const bool no_alloc;
     
-    // Track whether we're using external buffers (managed by llama_multi_slot_kv_allocator)
+    // Track whether we're using external buffers (managed by llama_stream_pool_allocator)
     bool use_external_buffers = false;
 };
 
@@ -175,23 +175,23 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
-    // fork multi-slot: bytes of the attention KV cache per device. The external KV allocator
-    // (llama_multi_slot_kv_allocator) sizes its buffers by this number only - other memory
+    // fork stream: bytes of the attention KV cache per device. The external KV allocator
+    // (llama_stream_pool_allocator) sizes its buffers by this number only - other memory
     // components (recurrent state, ...) must not count toward it, since they never use it.
     virtual std::map<ggml_backend_buffer_type_t, size_t> kv_breakdown() const { return memory_breakdown(); }
 
-    // fork multi-slot: attempt to grow this memory's externally-allocated KV pool so it can
-    // hold at least n_cells. Used by the decode path when a batch no longer fits (a multi-slot
+    // fork stream: attempt to grow this memory's externally-allocated KV pool so it can
+    // hold at least n_cells. Used by the decode path when a batch no longer fits (a stream
     // slot's pool is small at startup and grows on demand). Returns true only if an actual
     // resize happened; false when growth is not applicable (no external allocator) or was
     // neither needed nor possible.
     virtual bool kv_grow_if_needed(uint32_t n_cells) { (void)n_cells; return false; }
 
-    // fork multi-slot: current KV pool capacity in cells (tokens). Returns 0 for memories
+    // fork stream: current KV pool capacity in cells (tokens). Returns 0 for memories
     // that do not track dynamic cell allocation.
     virtual uint32_t get_kv_allocated_cells() const { return 0; }
 
-    // fork multi-slot test helper: relocate this memory's externally-allocated KV pool into a
+    // fork stream test helper: relocate this memory's externally-allocated KV pool into a
     // fresh same-size buffer (one contiguous copy per device) and re-point every tensor at the
     // identical offsets. No shape or stride changes. The old region is retained, not freed, so a
     // follow-up step can zero it to verify that no stale pointer survived the move. Returns true

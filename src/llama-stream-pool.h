@@ -7,13 +7,13 @@
 #include <map>
 #include <functional>
 
-// Initial capacity for multi-slot allocators: one allocation multiple.
-// Multi-slot mode is grow-on-demand — slots must not pre-reserve full-context
+// Initial capacity for stream allocators: one allocation multiple.
+// Stream mode is grow-on-demand — slots must not pre-reserve full-context
 // pools at startup (that exceeds the VRAM budget of a running server). The
 // final admission-time sizing design may revisit this value.
-static constexpr uint32_t LLAMA_MULTI_SLOT_INITIAL_CELLS = 8192;
+static constexpr uint32_t LLAMA_STREAM_POOL_MIN_CELLS = 8192;
 
-// multi-slot-mode KV buffer (non-VMM variant)
+// stream-mode KV buffer (non-VMM variant)
 //
 // Owns a single dynamically-sized device buffer for ONE slot's KV cache.
 // The buffer is allocated on demand and grown in fixed multiples; reallocation
@@ -25,10 +25,10 @@ static constexpr uint32_t LLAMA_MULTI_SLOT_INITIAL_CELLS = 8192;
 // Backend-portable: works with any ggml backend buffer type (CPU, CUDA, HIP, ...).
 // Data movement uses memcpy on the CPU backend and ggml tensor primitives elsewhere.
 //
-// Multi-device variant: llama_multi_slot_kv_allocator owns multiple buffers (one per device),
+// Multi-device variant: llama_stream_pool_allocator owns multiple buffers (one per device),
 // each with its own bytes_per_cell contribution. Used when KV is tensor-split across GPUs.
 
-struct llama_multi_slot_kv_config {
+struct llama_stream_pool_config {
     // bytes held per token across all layers (K + V) for this slot's model
     uint64_t bytes_per_cell = 0;
 
@@ -36,16 +36,16 @@ struct llama_multi_slot_kv_config {
     uint32_t alloc_multiple_cells = 8192;
 };
 
-class llama_multi_slot_kv_buffer {
+class llama_stream_pool_buffer {
 public:
-    llama_multi_slot_kv_buffer(
+    llama_stream_pool_buffer(
         ggml_backend_buffer_type_t buft,
-        const llama_multi_slot_kv_config & config);
-    ~llama_multi_slot_kv_buffer();
+        const llama_stream_pool_config & config);
+    ~llama_stream_pool_buffer();
 
     // not movable while a buffer is live (device pointer must stay stable)
-    llama_multi_slot_kv_buffer(const llama_multi_slot_kv_buffer &) = delete;
-    llama_multi_slot_kv_buffer & operator=(const llama_multi_slot_kv_buffer &) = delete;
+    llama_stream_pool_buffer(const llama_stream_pool_buffer &) = delete;
+    llama_stream_pool_buffer & operator=(const llama_stream_pool_buffer &) = delete;
 
     // allocate the initial region for 'cells' tokens (rounded up to the allocation multiple).
     // returns false if the backend cannot satisfy the request.
@@ -133,7 +133,7 @@ private:
     bool write_back(const uint8_t * host, void * dev_base, uint64_t n_bytes);
 
     ggml_backend_buffer_type_t buft_;
-    llama_multi_slot_kv_config config_;
+    llama_stream_pool_config config_;
 
     ggml_backend_buffer_t buffer_ = nullptr;  // current live device buffer
     void * base_ = nullptr;                   // its base pointer (stable until grow/alloc)
@@ -153,7 +153,7 @@ private:
 // When present in llama_memory_params, the KV cache uses its buffers instead of
 // allocating fresh per-context buffers via llama_memory_bufs::alloc_buf.
 
-struct llama_multi_slot_kv_device_config {
+struct llama_stream_pool_device_config {
     // bytes held per token on this device (sum of K+V for layers assigned here)
     uint64_t bytes_per_cell = 0;
     
@@ -161,18 +161,18 @@ struct llama_multi_slot_kv_device_config {
     uint32_t initial_cells = 8192;
 };
 
-class llama_multi_slot_kv_allocator {
+class llama_stream_pool_allocator {
 public:
     // Create an allocator for the given device configurations.
     // Maps buffer types to their per-device cell configs.
-    explicit llama_multi_slot_kv_allocator(
-        const std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> & device_configs);
+    explicit llama_stream_pool_allocator(
+        const std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config> & device_configs);
 
-    ~llama_multi_slot_kv_allocator();
+    ~llama_stream_pool_allocator();
 
     // Non-copyable/movable (owns device buffers)
-    llama_multi_slot_kv_allocator(const llama_multi_slot_kv_allocator &) = delete;
-    llama_multi_slot_kv_allocator & operator=(const llama_multi_slot_kv_allocator &) = delete;
+    llama_stream_pool_allocator(const llama_stream_pool_allocator &) = delete;
+    llama_stream_pool_allocator & operator=(const llama_stream_pool_allocator &) = delete;
 
     // Allocate initial regions for all devices based on their config's initial_cells.
     // Returns false if any allocation fails.
@@ -228,8 +228,8 @@ public:
 private:
     struct device_state {
         ggml_backend_buffer_type_t buft;
-        llama_multi_slot_kv_device_config config;
-        llama_multi_slot_kv_buffer * buffer = nullptr; // null until allocated
+        llama_stream_pool_device_config config;
+        llama_stream_pool_buffer * buffer = nullptr; // null until allocated
     };
 
     std::map<ggml_backend_buffer_type_t, device_state, std::less<>> devices_;

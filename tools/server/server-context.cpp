@@ -24,7 +24,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
-#include "../../src/llama-multi-slot.h"  // for multi-slot KV allocator support
+#include "../../src/llama-stream-pool.h"  // for stream KV allocator support
 
 #include <algorithm>
 #include <cstddef>
@@ -49,17 +49,17 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
-// Multi-slot mode: create per-slot KV backing for one context — n_parallel allocators
+// Stream mode: create per-slot KV backing for one context — n_parallel allocators
 // (sized from THAT context's own KV layout; initial_cells = 0 means full pool size) plus
 // one allocator-backed memory each. Common to the main and the draft/MTP contexts so
 // both are relocated per prompt. The caller owns the returned objects (release them in
 // reverse order: memories first, then allocators). With optional=true, a context without
 // an independent KV cache (e.g. shared-memory MTP reading the target's KV) is skipped
 // instead of failing.
-// Multi-slot mode support. Plain data describing the per-slot external KV backing; kept at
+// Stream mode support. Plain data describing the per-slot external KV backing; kept at
 // file scope so the lazy-creation helper (below) can reference it before server_context_impl.
 // When kv_cache_mode == STREAM, each slot gets its own allocator + memory, created lazily
-// on first use (ms_ensure_slot_backing) and switched per prompt in lockstep for both contexts.
+// on first use (stream_pool_ensure_slot_backing) and switched per prompt in lockstep for both contexts.
 // Stream mode (per-sequence pools): all KV access goes through seq_id 0 of the slot's own pool,
 // so server slot ids must never reach the KV layer as seq_ids there; in every other mode each
 // slot keeps its own seq_id as before.
@@ -67,18 +67,18 @@ static inline llama_seq_id kv_seq_of(int slot_id, llama_context * ctx) {
     return (ctx && llama_n_seq_max(ctx) <= 1) ? 0 : slot_id;
 }
 
-struct multi_slot_state {
+struct stream_mode_state {
     bool enabled = false;
 
     // Per-device allocators (one per buffer type/GPU)
-    std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> allocators;
+    std::vector<std::unique_ptr<llama_stream_pool_allocator>> allocators;
 
     // Per-slot memories (one per server_slot), using public API type
     std::vector<llama_memory_t> slot_memories;
 
     // MTP (draft) context backing — same shape as above, created via the same common
     // helper so the draft/MTP context is relocated per prompt too.
-    std::vector<std::unique_ptr<llama_multi_slot_kv_allocator>> allocators_dft;
+    std::vector<std::unique_ptr<llama_stream_pool_allocator>> allocators_dft;
     std::vector<llama_memory_t> slot_memories_dft;
 
     // TEST VERSION: counts completion requests; the 2nd one triggers a KV pure move
@@ -90,64 +90,64 @@ struct multi_slot_state {
 
     // Sticky scheduler: lock onto a slot and keep serving it (prefill + generation)
     // until its generation stops for any reason, then pick the next slot with pending
-    // work. Multi-slot mode never mixes slots in one llama_process — each round builds
+    // work. Stream mode never mixes slots in one llama_process — each round builds
     // the batch for the focused slot only (see pre_decode / update_slots).
     int32_t sched_current = -1;   // locked slot, or -1 when none
 };
 
-// Multi-slot mode: create the KV backing (one allocator + one memory) for a single slot,
+// Stream mode: create the KV backing (one allocator + one memory) for a single slot,
 // lazily on its first assignment. Backs both the main and the draft/MTP context in lockstep so
 // their pools move together per prompt. The allocators are sized from each context's persisted
 // bytes-per-cell (independent of any live pool — realloc-NULL style), so they can be created
-// after the internal measurement pool has been released. `ms` vectors must already be resized;
+// after the internal measurement pool has been released. `sp` vectors must already be resized;
 // a non-null slot_memories[i] means that slot is already backed (nothing to do).
-static bool ms_ensure_slot_backing(
+static bool stream_pool_ensure_slot_backing(
         llama_context * ctx_tgt,
         llama_context * ctx_dft,
                     int i_slot,
-                multi_slot_state & ms) {
+                stream_mode_state & sp) {
     // main context backing
-    if (!ms.slot_memories[i_slot]) {
+    if (!sp.slot_memories[i_slot]) {
         void * handle = llama_context_create_kv_allocator(ctx_tgt, llama_n_ctx_seq(ctx_tgt));
         if (!handle) {
-            SRV_ERR("multi-slot: failed to create KV allocator for slot %d\n", i_slot);
+            SRV_ERR("stream: failed to create KV allocator for slot %d\n", i_slot);
             return false;
         }
 
-        ms.allocators[i_slot].reset(static_cast<llama_multi_slot_kv_allocator *>(handle));
+        sp.allocators[i_slot].reset(static_cast<llama_stream_pool_allocator *>(handle));
 
-        ms.slot_memories[i_slot] = llama_memory_create_with_alloc(ctx_tgt, ms.allocators[i_slot].get());
-        if (!ms.slot_memories[i_slot]) {
-            SRV_ERR("multi-slot: failed to create KV memory for slot %d\n", i_slot);
-            ms.allocators[i_slot].reset();
+        sp.slot_memories[i_slot] = llama_memory_create_with_alloc(ctx_tgt, sp.allocators[i_slot].get());
+        if (!sp.slot_memories[i_slot]) {
+            SRV_ERR("stream: failed to create KV memory for slot %d\n", i_slot);
+            sp.allocators[i_slot].reset();
             return false;
         }
 
-        SRV_INF("multi-slot: slot %d main backing created lazily (%u cells, ~%.0f MiB)\n",
-                i_slot, ms.allocators[i_slot]->cells_allocated(),
-                (double)ms.allocators[i_slot]->total_bytes() / (1024.0 * 1024.0));
+        SRV_INF("stream: slot %d main backing created lazily (%u cells, ~%.0f MiB)\n",
+                i_slot, sp.allocators[i_slot]->cells_allocated(),
+                (double)sp.allocators[i_slot]->total_bytes() / (1024.0 * 1024.0));
     }
 
     // draft/MTP context backing (lockstep; skipped when there is no independent draft KV)
-    if (ctx_dft && i_slot < (int32_t)ms.slot_memories_dft.size() && !ms.slot_memories_dft[i_slot]) {
+    if (ctx_dft && i_slot < (int32_t)sp.slot_memories_dft.size() && !sp.slot_memories_dft[i_slot]) {
         void * handle = llama_context_create_kv_allocator(ctx_dft, llama_n_ctx_seq(ctx_dft));
         if (!handle) {
-            SRV_INF("multi-slot: draft has no independent KV cache for slot %d - skipping\n", i_slot);
+            SRV_INF("stream: draft has no independent KV cache for slot %d - skipping\n", i_slot);
             return true;
         }
 
-        ms.allocators_dft[i_slot].reset(static_cast<llama_multi_slot_kv_allocator *>(handle));
+        sp.allocators_dft[i_slot].reset(static_cast<llama_stream_pool_allocator *>(handle));
 
-        ms.slot_memories_dft[i_slot] = llama_memory_create_with_alloc(ctx_dft, ms.allocators_dft[i_slot].get());
-        if (!ms.slot_memories_dft[i_slot]) {
-            SRV_ERR("multi-slot: failed to create draft KV memory for slot %d\n", i_slot);
-            ms.allocators_dft[i_slot].reset();
+        sp.slot_memories_dft[i_slot] = llama_memory_create_with_alloc(ctx_dft, sp.allocators_dft[i_slot].get());
+        if (!sp.slot_memories_dft[i_slot]) {
+            SRV_ERR("stream: failed to create draft KV memory for slot %d\n", i_slot);
+            sp.allocators_dft[i_slot].reset();
             return false;
         }
 
-        SRV_INF("multi-slot: slot %d draft backing created lazily (%u cells, ~%.0f MiB)\n",
-                i_slot, ms.allocators_dft[i_slot]->cells_allocated(),
-                (double)ms.allocators_dft[i_slot]->total_bytes() / (1024.0 * 1024.0));
+        SRV_INF("stream: slot %d draft backing created lazily (%u cells, ~%.0f MiB)\n",
+                i_slot, sp.allocators_dft[i_slot]->cells_allocated(),
+                (double)sp.allocators_dft[i_slot]->total_bytes() / (1024.0 * 1024.0));
     }
 
     return true;
@@ -1255,8 +1255,8 @@ private:
     // slot coordination table: row lifecycle tracking + close->STOP routing (Phase 1)
     std::unique_ptr<server_slot_table> slot_table;
 
-        // Multi-slot mode support (the multi_slot_state struct is defined at file scope above)
-    multi_slot_state ms;
+        // Stream mode support (the stream_mode_state struct is defined at file scope above)
+    stream_mode_state sp;
 
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
@@ -1267,26 +1267,26 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
-        // Clean up multi-slot mode before tearing down the context: free each slot's memory
+        // Clean up stream mode before tearing down the context: free each slot's memory
         // first (it references its allocator's device buffers), then release the allocators.
-        if (ms.enabled) {
-            for (llama_memory_t mem : ms.slot_memories) {
+        if (sp.enabled) {
+            for (llama_memory_t mem : sp.slot_memories) {
                 if (mem) {
                     llama_memory_free(mem);
                 }
             }
-            ms.slot_memories.clear();
-            ms.allocators.clear(); // frees each allocator's device buffers
+            sp.slot_memories.clear();
+            sp.allocators.clear(); // frees each allocator's device buffers
 
-            for (llama_memory_t mem : ms.slot_memories_dft) {
+            for (llama_memory_t mem : sp.slot_memories_dft) {
                 if (mem) {
                     llama_memory_free(mem);
                 }
             }
-            ms.slot_memories_dft.clear();
-            ms.allocators_dft.clear(); // frees each allocator's device buffers
+            sp.slot_memories_dft.clear();
+            sp.allocators_dft.clear(); // frees each allocator's device buffers
 
-            ms.enabled = false;
+            sp.enabled = false;
         }
 
         spec.reset();
@@ -1680,13 +1680,13 @@ private:
         // Initialize stream mode if enabled
         if (params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_STREAM) {
             
-            ms.enabled = true;
+            sp.enabled = true;
             batch.single_seq = true;   // KV seq ids are always 0 in stream mode (see kv_seq_of)
-            SRV_INF("%s", "multi-slot mode enabled\n");
+            SRV_INF("%s", "stream mode enabled\n");
 
             // Release the internal (kv-fit / ctor) measurement pools first, so VRAM holds only
             // the model weights until real prompts arrive. Per-slot external pools are created
-            // lazily on each slot's first assignment (ms_ensure_slot_backing), sized from the
+            // lazily on each slot's first assignment (stream_pool_ensure_slot_backing), sized from the
             // bytes-per-cell persisted in each context — never coexisting with these pools.
             llama_context_release_internal_kv(ctx_tgt);
             if (ctx_dft) {
@@ -1695,12 +1695,12 @@ private:
 
             // Reserve the per-slot backing vectors (filled lazily): one allocator + one memory
             // per slot for the main context, same shape for the draft/MTP context.
-            ms.allocators.resize(params_base.n_parallel);
-            ms.slot_memories.assign(params_base.n_parallel, nullptr);
-            ms.allocators_dft.resize(params_base.n_parallel);
-            ms.slot_memories_dft.assign(params_base.n_parallel, nullptr);
+            sp.allocators.resize(params_base.n_parallel);
+            sp.slot_memories.assign(params_base.n_parallel, nullptr);
+            sp.allocators_dft.resize(params_base.n_parallel);
+            sp.slot_memories_dft.assign(params_base.n_parallel, nullptr);
 
-            SRV_INF("multi-slot: internal pools released; %d slot backing(s) deferred until first use\n",
+            SRV_INF("stream: internal pools released; %d slot backing(s) deferred until first use\n",
                     params_base.n_parallel);
         }
 
@@ -3928,28 +3928,28 @@ private:
         // has live work; otherwise take the next eligible slot (lowest id). A slot drops out
         // as soon as its generation stops for any reason (EOS, stop condition, release on
         // connection close) — those paths clear has_next_token / set the state to IDLE.
-        if (ms.enabled) {
+        if (sp.enabled) {
             const auto has_live_work = [](const server_slot & s) {
                 return (s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT) ||
                        (s.state == SLOT_STATE_GENERATING && s.has_next_token);
             };
 
-            if (!(ms.sched_current >= 0 && ms.sched_current < (int32_t) slots.size() && has_live_work(slots[ms.sched_current]))) {
-                ms.sched_current = -1;
+            if (!(sp.sched_current >= 0 && sp.sched_current < (int32_t) slots.size() && has_live_work(slots[sp.sched_current]))) {
+                sp.sched_current = -1;
                 for (auto & slot : slots) {
                     if (has_live_work(slot)) {
-                        ms.sched_current = slot.id;
+                        sp.sched_current = slot.id;
                         break;
                     }
                 }
             }
 
             // TTS and realtime conversations drive their own decode loops and cannot be served
-            // through the per-slot memory switch — reject them in multi-slot mode.
+            // through the per-slot memory switch — reject them in stream mode.
             for (auto & slot : slots) {
                 if (slot.is_processing() && (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME)) {
-                    SLT_ERR(slot, "%s", "rejected: TTS/realtime is not supported in multi-slot mode\n");
-                    send_error(slot, "TTS/realtime not supported in multi-slot mode", ERROR_TYPE_SERVER);
+                    SLT_ERR(slot, "%s", "rejected: TTS/realtime is not supported in stream mode\n");
+                    send_error(slot, "TTS/realtime not supported in stream mode", ERROR_TYPE_SERVER);
                     slot.release();
                 }
             }
@@ -3987,17 +3987,17 @@ private:
         // build runs prompt-cache and position queries (llama_get_memory) that must see the
         // focused slot's KV, not the previous round's. Only on change — consecutive rounds on
         // the same slot keep it.
-        if (ms.enabled && ms.sched_current >= 0 && ms.sched_current != ms.active_slot) {
+        if (sp.enabled && sp.sched_current >= 0 && sp.sched_current != sp.active_slot) {
             // Lazily create this slot's KV backing on its first assignment: allocator + memory
             // from the context's persisted bytes-per-cell, main and draft in lockstep. The
             // internal measurement pools were released at init, so this is the only VRAM held.
-            if (!ms_ensure_slot_backing(ctx_tgt, ctx_dft, ms.sched_current, ms)) {
-                SRV_ERR("multi-slot: failed to back slot %d\n", ms.sched_current);
-                abort_all_slots("multi-slot: failed to back slot " + std::to_string(ms.sched_current));
+            if (!stream_pool_ensure_slot_backing(ctx_tgt, ctx_dft, sp.sched_current, sp)) {
+                SRV_ERR("stream: failed to back slot %d\n", sp.sched_current);
+                abort_all_slots("stream: failed to back slot " + std::to_string(sp.sched_current));
                 return;
             }
 
-            llama_context_set_active_memory(ctx_tgt, ms.slot_memories[ms.sched_current]);
+            llama_context_set_active_memory(ctx_tgt, sp.slot_memories[sp.sched_current]);
 
             // The server batch captured the context's memory pointer at construction time and
             // decode() reads THAT (for position inference), not the context member — re-point it
@@ -4008,13 +4008,13 @@ private:
             // The draft/MTP context's per-slot pools switch in lockstep. Its decode batches are
             // long-lived (built at spec init) and captured the original memory, so they must be
             // re-pointed too — set_active_memory destroys that stale memory underneath them.
-            if (!ms.slot_memories_dft.empty() && ms.sched_current < (int32_t)ms.slot_memories_dft.size()) {
-                llama_context_set_active_memory(ctx_dft, ms.slot_memories_dft[ms.sched_current]);
+            if (!sp.slot_memories_dft.empty() && sp.sched_current < (int32_t)sp.slot_memories_dft.size()) {
+                llama_context_set_active_memory(ctx_dft, sp.slot_memories_dft[sp.sched_current]);
                 common_speculative_sync_batch_mem(spec.get(), llama_get_memory(ctx_dft));
             }
 
-            SRV_INF("multi-slot: active memory switched to slot %d\n", ms.sched_current);
-            ms.active_slot = ms.sched_current;
+            SRV_INF("stream: active memory switched to slot %d\n", sp.sched_current);
+            sp.active_slot = sp.sched_current;
         }
 
         try {
@@ -4328,8 +4328,8 @@ private:
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
-            // in multi-slot mode only the focused slot is processed this round
-            if (ms.enabled && slot.id != ms.sched_current) {
+            // in stream mode only the focused slot is processed this round
+            if (sp.enabled && slot.id != sp.sched_current) {
                 return;
             }
 
@@ -4468,8 +4468,8 @@ private:
         server_slot * big_prefill = nullptr;
 
         // check if sticky_prefill is still active
-        // (in multi-slot mode only the focused slot may claim a dedicated prefill round)
-        if (sticky_prefill && ms.enabled && sticky_prefill->id != ms.sched_current) {
+        // (in stream mode only the focused slot may claim a dedicated prefill round)
+        if (sticky_prefill && sp.enabled && sticky_prefill->id != sp.sched_current) {
             sticky_prefill = nullptr;
         }
         if (sticky_prefill) {
@@ -4486,7 +4486,7 @@ private:
 
         if (!big_prefill) {
             iterate(slots, [&](server_slot & slot) {
-                if (ms.enabled && slot.id != ms.sched_current) {
+                if (sp.enabled && slot.id != sp.sched_current) {
                     return;
                 }
 
@@ -4528,7 +4528,7 @@ private:
         // update the batch with the sampled/drafted tokens; skipped on big-prefill rounds (decode stalls one round)
         if (!big_prefill) {
             iterate(generating, [&](server_slot & slot) {
-                if (ms.enabled && slot.id != ms.sched_current) {
+                if (sp.enabled && slot.id != sp.sched_current) {
                     return;
                 }
                 slot.handle_last_sampled_token(batch);
@@ -4547,8 +4547,8 @@ private:
                     return; // batch is full, skip remaining slots
                 }
 
-                // in multi-slot mode only the focused slot contributes tokens to this round
-                if (ms.enabled && slot.id != ms.sched_current) {
+                // in stream mode only the focused slot contributes tokens to this round
+                if (sp.enabled && slot.id != sp.sched_current) {
                     return;
                 }
 
@@ -4589,17 +4589,17 @@ private:
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
 
-                        // Multi-slot mode: pre-allocate enough KV capacity for prompt + 4K generation headroom
-                        if (ms.enabled && ms.sched_current >= 0 && ms.sched_current < (int32_t)ms.slot_memories.size()) {
+                        // Stream mode: pre-allocate enough KV capacity for prompt + 4K generation headroom
+                        if (sp.enabled && sp.sched_current >= 0 && sp.sched_current < (int32_t)sp.slot_memories.size()) {
                             const uint32_t n_prompt = slot.task->n_tokens();
                             const uint32_t n_headroom = 4096;
-                            const uint32_t n_alloc_mult = LLAMA_MULTI_SLOT_INITIAL_CELLS; // 8192
+                            const uint32_t n_alloc_mult = LLAMA_STREAM_POOL_MIN_CELLS; // 8192
 
                             // Round up (prompt + headroom) to next multiple of alloc_mult
                             const uint32_t n_raw = n_prompt + n_headroom;
                             const uint32_t n_required = ((n_raw + n_alloc_mult - 1) / n_alloc_mult) * n_alloc_mult;
 
-                            llama_memory_t slot_mem = ms.slot_memories[ms.sched_current];
+                            llama_memory_t slot_mem = sp.slot_memories[sp.sched_current];
                             if (slot_mem) {
                                 // PER-PROMPT BUFFER MANAGEMENT: on each new completion request
                                 // (#2+), relocate this slot's KV pool into a fresh full-size
@@ -4607,31 +4607,31 @@ private:
                                 // pointer (validated live on rocky2 2026-12-05) — then free
                                 // the old region. The init-time pool serves request #1.
                                 if (slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
-                                    ms.n_completions++;
-                                    SLT_INF(slot, "multi-slot: completion request #%d\n", ms.n_completions);
+                                    sp.n_completions++;
+                                    SLT_INF(slot, "stream: completion request #%d\n", sp.n_completions);
 
-                                    if (ms.n_completions >= 2) {
+                                    if (sp.n_completions >= 2) {
                                         const bool moved = llama_memory_kv_pure_move(slot.ctx_tgt, slot_mem);
-                                        SLT_INF(slot, "multi-slot: KV pool relocated on completion #%d: %s\n",
-                                                ms.n_completions, moved ? "done" : "FAILED");
+                                        SLT_INF(slot, "stream: KV pool relocated on completion #%d: %s\n",
+                                                sp.n_completions, moved ? "done" : "FAILED");
 
                                         // The draft/MTP pool of this slot moves in lockstep — same
                                         // full-size buffer and single-memcpy relocation as main.
-                                        if (!ms.slot_memories_dft.empty() &&
-                                            ms.sched_current < (int32_t)ms.slot_memories_dft.size()) {
-                                            const bool moved_dft = llama_memory_kv_pure_move(ctx_dft, ms.slot_memories_dft[ms.sched_current]);
-                                            SLT_INF(slot, "multi-slot: MTP KV pool relocated on completion #%d: %s\n",
-                                                    ms.n_completions, moved_dft ? "done" : "FAILED");
+                                        if (!sp.slot_memories_dft.empty() &&
+                                            sp.sched_current < (int32_t)sp.slot_memories_dft.size()) {
+                                            const bool moved_dft = llama_memory_kv_pure_move(ctx_dft, sp.slot_memories_dft[sp.sched_current]);
+                                            SLT_INF(slot, "stream: MTP KV pool relocated on completion #%d: %s\n",
+                                                    sp.n_completions, moved_dft ? "done" : "FAILED");
                                         }
                                     }
                                 }
 
                                 bool ok = llama_memory_ensure_kv_capacity(slot.ctx_tgt, slot_mem, n_required);
-                                SLT_INF(slot, "multi-slot: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
+                                SLT_INF(slot, "stream: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
                                         n_required, n_prompt);
 
                                 if (!ok) {
-                                    SLT_WRN(slot, "multi-slot: failed to pre-allocate KV capacity of %u cells\n", n_required);
+                                    SLT_WRN(slot, "stream: failed to pre-allocate KV capacity of %u cells\n", n_required);
                                 }
                             }
                         }
@@ -5513,9 +5513,9 @@ private:
         // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
         // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
         iterate(slots, [&](server_slot & slot) {
-            // in multi-slot mode only the focused slot has tokens in this round's batch;
+            // in stream mode only the focused slot has tokens in this round's batch;
             // stale indices from other slots must not be checked against this view
-            if (ms.enabled && slot.id != ms.sched_current) {
+            if (sp.enabled && slot.id != sp.sched_current) {
                 return;
             }
 
@@ -5532,8 +5532,8 @@ private:
         };
 
         iterate(slots, [&](server_slot & slot) {
-            // in multi-slot mode only the focused slot was decoded this round; skip all others
-            if (ms.enabled && slot.id != ms.sched_current) {
+            // in stream mode only the focused slot was decoded this round; skip all others
+            if (sp.enabled && slot.id != sp.sched_current) {
                 return;
             }
 

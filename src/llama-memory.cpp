@@ -121,7 +121,7 @@ ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_back
 
 ggml_backend_buffer_t llama_memory_bufs::emplace_external(ggml_context_ptr ctx, ggml_backend_buffer_t external_buf) {
     // Place tensors into an externally-provided buffer using tallocr
-    // The buffer is owned by llama_multi_slot_kv_allocator, not by us
+    // The buffer is owned by llama_stream_pool_allocator, not by us
     
     if (!external_buf) {
         throw std::runtime_error("failed to place tensors in external buffer: null external_buf");

@@ -3417,11 +3417,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 const bool mtp_on_hybrid_nemotron =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
 
-                // fork multi-slot: pass the external allocator through for every context type.
+                // fork stream: pass the external allocator through for every context type.
                 // The server sizes each context's allocators from THAT context's own KV layout
                 // (ms_backing_init probe), so MTP/draft secondary memories match their allocator
                 // exactly and get per-slot relocation (kv_pure_move) like main.
-                llama_multi_slot_kv_allocator * kv_alloc = params.kv_alloc;
+                llama_stream_pool_allocator * kv_alloc = params.kv_alloc;
 
                 if (llm_arch_is_recurrent(arch)) {
                     res = new llama_memory_recurrent(

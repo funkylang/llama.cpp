@@ -1,5 +1,5 @@
 #include "llama-context.h"
-#include "llama-multi-slot.h"
+#include "llama-stream-pool.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -200,7 +200,7 @@ llama_context::llama_context(
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
-    // fork multi-slot: preserve the caller's params for building matching secondary memories
+    // fork stream: preserve the caller's params for building matching secondary memories
     init_params = params;
 
     t_start_us = model.t_start_us;
@@ -574,7 +574,7 @@ llama_context::llama_context(
 
         memory = llama_memory_ptr(model.create_memory(params_mem, cparams), [](llama_memory_i * p) { delete p; });
 
-        // fork multi-slot: persist per-device KV bytes-per-cell while the internal pool is
+        // fork stream: persist per-device KV bytes-per-cell while the internal pool is
         // still alive. It is intrinsic to model+cparams (independent of pool size / kv-fit),
         // so kv_alloc_configs() can size external slot allocators from it later even after this
         // pool is released — that is what makes on-demand/realloc-NULL pool creation possible.
@@ -1095,7 +1095,7 @@ void llama_context::invalidate_graph_caches() {
 }
 
 void llama_context::set_active_memory(llama_memory_t mem) {
-    // non-owning control: the caller (e.g. server multi-slot table) keeps ownership
+    // non-owning control: the caller (e.g. server stream table) keeps ownership
     // of every memory, so switching never frees a slot's KV data. Swapping `memory`
     // here drops any previous pointer; if it was the context's own auto-created
     // memory it is released now, and any prior no-op-controlled external one is not
@@ -1116,7 +1116,7 @@ void llama_context::release_active_memory() {
     invalidate_graph_caches();
 }
 
-// fork multi-slot: build an additional memory that is dimensionally identical to this
+// fork stream: build an additional memory that is dimensionally identical to this
 // context's own memory, but whose KV buffers come from the given external allocator.
 // Mirrors the constructor's params_mem construction (reading KV config from init_params)
 // so a secondary memory can be swapped in as the active memory via set_active_memory().
@@ -1125,7 +1125,7 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
         return nullptr;
     }
 
-    auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(external_allocator);
+    auto * alloc = static_cast<llama_stream_pool_allocator *>(external_allocator);
 
     // Dimensional identity with this context's own memory is mandatory: sched_reserve()
     // always builds graphs for cparams.n_seq_max sequences (read from the CONTEXT, not the
@@ -1158,22 +1158,22 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
     return reinterpret_cast<llama_memory_t>(mem_i);
 }
 
-std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config>
+std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config>
 llama_context::kv_alloc_configs(uint32_t initial_cells) const {
-    std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> configs;
+    std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config> configs;
 
     // Number of cells the context's own attention KV tensors hold — the divisor that
     // turns total bytes into the true per-token cost. Non-unified mode stores n_seq_max
     // slices of n_ctx_seq cells each (tensor ne = [embd, kv_size, n_stream]), so divide
     // by that total; dividing by n_ctx_seq alone would inflate bytes_per_cell by
-    // n_seq_max and oversize every multi-slot allocation.
+    // n_seq_max and oversize every stream allocation.
     const uint64_t kv_cells = cparams.kv_unified ?
         (init_params.n_kv_cache > 0 ? GGML_PAD(init_params.n_kv_cache, 256u) : cparams.n_ctx_seq) :
         uint64_t(cparams.n_seq_max) * cparams.n_ctx_seq;
 
     // initial_cells == 0 means "size the allocator to this context's FULL pool" (the same
     // number of cells its own KV tensors hold), so a secondary memory built from it matches
-    // the layout exactly with no on-demand growth needed. Used by multi-slot test mode.
+    // the layout exactly with no on-demand growth needed. Used by stream test mode.
     const uint32_t cells_to_use = (initial_cells == 0) ? (uint32_t)kv_cells : initial_cells;
 
     if (kv_cells == 0 || cells_to_use == 0) {
@@ -1183,14 +1183,14 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
     // Read the per-device bytes-per-cell from the persisted kv_bytes_per_cell map (captured in
     // the ctor while the internal pool was alive). This is what makes on-demand / realloc-NULL
     // allocation work: external slot allocators can be sized after the context's own memory has
-    // been released (memory == null), so multi-slot pools need never coexist with the pool they
+    // been released (memory == null), so stream pools need never coexist with the pool they
     // replace. kv_breakdown()/kv_cells are intrinsic to model+cparams and identical for every
     // secondary memory built from this context, so these values apply to those too.
     for (const auto & [buft, bytes_per_cell] : kv_bytes_per_cell) {
         if (bytes_per_cell == 0) {
             continue;
         }
-        llama_multi_slot_kv_device_config cfg;
+        llama_stream_pool_device_config cfg;
         cfg.bytes_per_cell = bytes_per_cell;
         cfg.initial_cells  = cells_to_use;
         configs[buft]      = cfg;
@@ -2744,11 +2744,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
 
-                    // fork multi-slot: grow the KV cache in fixed 8K cell chunks when a batch no longer fits.
+                    // fork stream: grow the KV cache in fixed 8K cell chunks when a batch no longer fits.
                     // (Agreed strategy: allocate prompt_size + 4K at admission, then +8192 cells per growth.)
                     const uint32_t have = memory->get_kv_allocated_cells();
                     if (have > 0) {
-                        const uint32_t want = std::min(have + LLAMA_MULTI_SLOT_INITIAL_CELLS, (uint32_t) cparams.n_ctx_seq);
+                        const uint32_t want = std::min(have + LLAMA_STREAM_POOL_MIN_CELLS, (uint32_t) cparams.n_ctx_seq);
 
                         if (want > have && memory->kv_grow_if_needed(want)) {
                             LLAMA_LOG_WARN("%s: grew KV %u -> %u cells, retrying batch of %d tokens\n",
@@ -5268,7 +5268,7 @@ void llama_memory_free(llama_memory_t mem) {
         return;
     }
 
-    // The memory's KV buffers may be externally owned (multi-slot mode via kv_alloc),
+    // The memory's KV buffers may be externally owned (stream mode via kv_alloc),
     // in which case emplace_external() kept them out of the owned `bufs` vector so they
     // are not freed here. A plain delete is safe and correct for both cases:
     //   - internal buffers  -> released by llama_memory_bufs::~ via its bufs entries
@@ -5329,7 +5329,7 @@ void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t ini
         return nullptr;
     }
 
-    auto * alloc = new llama_multi_slot_kv_allocator(configs);
+    auto * alloc = new llama_stream_pool_allocator(configs);
     if (!alloc->alloc_initial()) {
         delete alloc;
         return nullptr;
@@ -5339,7 +5339,7 @@ void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t ini
 }
 
 void llama_kv_allocator_free(void * alloc) {
-    delete static_cast<llama_multi_slot_kv_allocator *>(alloc);
+    delete static_cast<llama_stream_pool_allocator *>(alloc);
 }
 
 void llama_context_release_internal_kv(llama_context * ctx) {

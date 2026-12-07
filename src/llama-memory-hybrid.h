@@ -40,8 +40,8 @@ public:
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
-                            /* fork multi-slot: external allocator for the attention part only */
-       class llama_multi_slot_kv_allocator * kv_alloc = nullptr);
+                            /* fork stream: external allocator for the attention part only */
+       class llama_stream_pool_allocator * kv_alloc = nullptr);
 
     ~llama_memory_hybrid() = default;
 
@@ -73,16 +73,16 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
-    // fork multi-slot: only the attention part uses the external KV allocator -
+    // fork stream: only the attention part uses the external KV allocator -
     // the recurrent state is allocated internally and must not count toward its sizing
     std::map<ggml_backend_buffer_type_t, size_t> kv_breakdown() const override { return mem_attn->memory_breakdown(); }
 
-    // fork multi-slot: growth delegates to the attention KV cache (recurrent state has none).
+    // fork stream: growth delegates to the attention KV cache (recurrent state has none).
     bool kv_grow_if_needed(uint32_t n_cells) override { return mem_attn->kv_grow_if_needed(n_cells); }
 
     uint32_t get_kv_allocated_cells() const override { return mem_attn->get_kv_allocated_cells(); }
 
-    // fork multi-slot: pure move delegates to the attention KV cache as well.
+    // fork stream: pure move delegates to the attention KV cache as well.
     bool kv_pure_move() override { return mem_attn->kv_pure_move(); }
 
     // state write/load

@@ -90,7 +90,7 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
 // Re-point the implementations' persistent decode batches at a new active memory of the
-// draft context (multi-slot mode swaps it per slot). Must run after every
+// draft context (stream mode swaps it per slot). Must run after every
 // llama_context_set_active_memory on the draft context.
 void common_speculative_sync_batch_mem(common_speculative * spec, llama_memory_t mem);
 

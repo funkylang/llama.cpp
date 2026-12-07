@@ -4,7 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
-#include "llama-multi-slot.h"
+#include "llama-stream-pool.h"
 
 #include <algorithm>
 #include <cassert>
@@ -82,7 +82,7 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
-             class llama_multi_slot_kv_allocator * kv_alloc) :
+             class llama_stream_pool_allocator * kv_alloc) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc), kv_alloc_(kv_alloc),
@@ -278,7 +278,7 @@ llama_kv_cache::llama_kv_cache(
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         if (kv_alloc_ && !no_alloc) {
-            // Use external allocator's buffer for multi-slot mode
+            // Use external allocator's buffer for stream mode
             ggml_backend_buffer_t ext_buf = kv_alloc_->get_buffer(buft);
             if (ext_buf) {
                 ggml_backend_buffer_t buf = ctxs_bufs.emplace_external(std::move(ctx), ext_buf);
@@ -1263,7 +1263,7 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
-// Dynamic KV cache resizing for multi-slot mode.
+// Dynamic KV cache resizing for stream mode.
 // Grows the cache (and its external backing buffer) so that at least n_cells fit, preserving
 // existing cell data and regenerating tensor shapes (graphs rebuild against the new dims).
 bool llama_kv_cache::resize_kv(uint32_t n_cells) {
@@ -1272,7 +1272,7 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     }
 
     if (!kv_alloc_ || !ctxs_bufs.use_external_buffers) {
-        LLAMA_LOG_ERROR("%s: resize_kv() only supported for externally-allocated (multi-slot) KV\n", __func__);
+        LLAMA_LOG_ERROR("%s: resize_kv() only supported for externally-allocated (stream) KV\n", __func__);
         return false;
     }
 
@@ -1472,7 +1472,7 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     return true;
 }
 
-// fork multi-slot test helper: relocate all KV data into a FRESH same-size buffer and re-point
+// fork stream test helper: relocate all KV data into a FRESH same-size buffer and re-point
 // every tensor at identical offsets. No shape or stride changes at all - the layout of the new
 // region is byte-for-byte identical to the old one, so the entire device region moves as ONE
 // contiguous copy (unlike resize_kv, where row offsets shift with kv_size). The existing
@@ -1482,7 +1482,7 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 // stays correct while the old region holds zeros, every pointer has verifiably moved.
 bool llama_kv_cache::pure_move_kv() {
     if (!kv_alloc_ || !ctxs_bufs.use_external_buffers) {
-        LLAMA_LOG_ERROR("%s: kv_pure_move() only supported for externally-allocated (multi-slot) KV\n", __func__);
+        LLAMA_LOG_ERROR("%s: kv_pure_move() only supported for externally-allocated (stream) KV\n", __func__);
         return false;
     }
 

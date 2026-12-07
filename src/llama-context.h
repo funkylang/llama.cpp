@@ -8,7 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
-#include "llama-multi-slot.h"  // fork multi-slot: external KV allocator sizing
+#include "llama-stream-pool.h"  // fork stream: external KV allocator sizing
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -63,17 +63,17 @@ struct llama_context {
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
-    // multi-slot mode: create an additional memory for this context, backed by an external
+    // stream mode: create an additional memory for this context, backed by an external
     // allocator, with the exact KV configuration of this context (so it can be swapped in as
     // the active memory via set_active_memory()). Non-owning wrt the allocator.
     llama_memory_t create_secondary_memory(void * external_allocator) const;
 
-    // multi-slot mode: report the per-device configs needed to build an external KV allocator
+    // stream mode: report the per-device configs needed to build an external KV allocator
     // that exactly fits this context's KV cache. Reads the real bytes-per-cell from this context's
     // own memory layout (no heuristics); each secondary memory we create later shares this exact
     // layout, so these values apply to it as well. `initial_cells` is the starting capacity in
     // cells for every device (it grows on demand). Empty if there is no usable KV memory yet.
-    std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> kv_alloc_configs(uint32_t initial_cells) const;
+    std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config> kv_alloc_configs(uint32_t initial_cells) const;
 
     ggml_backend_sched_t get_sched() const;
 
@@ -88,14 +88,14 @@ struct llama_context {
 
     llama_memory_t get_memory() const;
 
-    // multi-slot mode: select which memory this context uses for its graphs and
+    // stream mode: select which memory this context uses for its graphs and
     // token processing. The memory is controlled NON-OWNINGLY (the caller keeps
     // ownership of every memory, so all slots' KV stays alive). Invalidates the
     // cached graphs and marks the scheduler for re-reservation, so on the next
     // sched_reserve() the graphs rebind to the new memory's tensors.
     void set_active_memory(llama_memory_t mem);
 
-    // fork multi-slot: drop this context's currently-active memory and its owned internal KV
+    // fork stream: drop this context's currently-active memory and its owned internal KV
     // pool, leaving memory empty (like realloc's free half). The owning deleter of the
     // displaced internal pool runs, so its device buffers are released; external (non-owning)
     // memories set via set_active_memory() are not double-freed. Used to free the kv-fit /
@@ -370,7 +370,7 @@ private:
 
     llama_cparams cparams;
 
-    // fork multi-slot: keep the caller's context params so secondary (per-slot) memories
+    // fork stream: keep the caller's context params so secondary (per-slot) memories
     // can be built with the identical KV configuration as this context's own memory.
     // Only the KV-config fields are read from it (type_k/type_v/swa_full/ctx_type).
     llama_context_params init_params;
@@ -383,7 +383,7 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
-    // fork multi-slot: per-device KV bytes-per-cell, captured from this context's own memory
+    // fork stream: per-device KV bytes-per-cell, captured from this context's own memory
     // layout at construction (while its internal pool is alive). Intrinsic to model+cparams —
     // independent of pool size / kv-fit — so it persists after the internal pool is freed and
     // lets kv_alloc_configs() size external allocators with no live memory (realloc-NULL style).

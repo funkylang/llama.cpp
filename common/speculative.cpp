@@ -218,7 +218,7 @@ struct common_speculative_impl {
 
     // Re-point the internal decode batches at a context memory that changed underneath them:
     // the batches capture the context's active memory at construction time, so callers must
-    // sync them whenever it is switched (e.g. multi-slot mode swapping per-slot KV pools).
+    // sync them whenever it is switched (e.g. stream mode swapping per-slot KV pools).
     // No-op for implementations without persistent GPU batches.
     virtual void sync_batch_mem(llama_memory_t /*mem*/) {}
 };
@@ -3454,7 +3454,7 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 }
 
 // Re-point the implementations' persistent decode batches at a new active memory of the
-// draft context (multi-slot mode swaps it per slot). Must run after every
+// draft context (stream mode swaps it per slot). Must run after every
 // llama_context_set_active_memory on the draft context.
 void common_speculative_sync_batch_mem(common_speculative * spec, llama_memory_t mem) {
     if (spec == nullptr) {

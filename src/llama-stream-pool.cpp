@@ -1,4 +1,4 @@
-#include "llama-multi-slot.h"
+#include "llama-stream-pool.h"
 
 #include <cstdint>
 #include <cstring>
@@ -35,7 +35,7 @@ struct temp_ctx {
 ggml_tensor * wrap_region(ggml_context * ctx, ggml_backend_buffer_t buffer, void * addr, uint64_t n_bytes) {
     const int64_t nelem = (int64_t)(n_bytes / 4);
     ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nelem);
-    ggml_set_name(t, "multi_slot_kv_tmp");
+    ggml_set_name(t, "stream_pool_kv_tmp");
     const enum ggml_status st = ggml_backend_tensor_alloc(buffer, t, addr);
     GGML_ASSERT(st == GGML_STATUS_SUCCESS);
     return t;
@@ -51,14 +51,14 @@ uint64_t round_up(uint64_t v, uint64_t multiple) {
 
 } // namespace
 
-llama_multi_slot_kv_buffer::llama_multi_slot_kv_buffer(
+llama_stream_pool_buffer::llama_stream_pool_buffer(
         ggml_backend_buffer_type_t buft,
-        const llama_multi_slot_kv_config & config) :
+        const llama_stream_pool_config & config) :
     buft_(buft),
     config_(config) {
 }
 
-llama_multi_slot_kv_buffer::~llama_multi_slot_kv_buffer() {
+llama_stream_pool_buffer::~llama_stream_pool_buffer() {
     release_retained_region();
     if (buffer_) {
         ggml_backend_buffer_free(buffer_);
@@ -67,7 +67,7 @@ llama_multi_slot_kv_buffer::~llama_multi_slot_kv_buffer() {
     base_ = nullptr;
 }
 
-bool llama_multi_slot_kv_buffer::alloc(uint32_t cells) {
+bool llama_stream_pool_buffer::alloc(uint32_t cells) {
     if (cells == 0 || config_.bytes_per_cell == 0) {
         return false;
     }
@@ -86,7 +86,7 @@ bool llama_multi_slot_kv_buffer::alloc(uint32_t cells) {
     return true;
 }
 
-bool llama_multi_slot_kv_buffer::grow_to(uint32_t cells) {
+bool llama_stream_pool_buffer::grow_to(uint32_t cells) {
     const uint64_t needed = round_up((uint64_t)cells, config_.alloc_multiple_cells);
     if (needed <= cells_allocated_) {
         return true;  // already fits
@@ -157,7 +157,7 @@ bool llama_multi_slot_kv_buffer::grow_to(uint32_t cells) {
 
 // Copy n_bytes from (src_buf, src_base) to (dst_buf, dst_base).
 // CPU: direct memcpy. GPU: wrap both regions as temp tensors and tensor_copy.
-bool llama_multi_slot_kv_buffer::move_data(
+bool llama_stream_pool_buffer::move_data(
         ggml_backend_buffer_t src_buf, void * src_base,
         ggml_backend_buffer_t dst_buf, void * dst_base,
         uint64_t n_bytes) {
@@ -178,7 +178,7 @@ bool llama_multi_slot_kv_buffer::move_data(
     return true;
 }
 
-bool llama_multi_slot_kv_buffer::read_back(void * dev_base, uint8_t * host, uint64_t n_bytes) {
+bool llama_stream_pool_buffer::read_back(void * dev_base, uint8_t * host, uint64_t n_bytes) {
     if (n_bytes == 0) {
         return true;
     }
@@ -192,7 +192,7 @@ bool llama_multi_slot_kv_buffer::read_back(void * dev_base, uint8_t * host, uint
     return true;
 }
 
-bool llama_multi_slot_kv_buffer::write_back(const uint8_t * host, void * dev_base, uint64_t n_bytes) {
+bool llama_stream_pool_buffer::write_back(const uint8_t * host, void * dev_base, uint64_t n_bytes) {
     if (n_bytes == 0) {
         return true;
     }
@@ -208,7 +208,7 @@ bool llama_multi_slot_kv_buffer::write_back(const uint8_t * host, void * dev_bas
 
 // Copy n_bytes from (src_buf, src_base) to (dst_buf, dst_base).
 // CPU: memcpy. GPU: wrap both regions as temp tensors bound to their buffers and tensor_copy.
-bool llama_multi_slot_kv_buffer::copy_range(
+bool llama_stream_pool_buffer::copy_range(
         ggml_backend_buffer_t dst_buf, void * dst_base,
         ggml_backend_buffer_t src_buf, const void * src_base, uint64_t n_bytes) {
     if (n_bytes == 0) {
@@ -229,7 +229,7 @@ bool llama_multi_slot_kv_buffer::copy_range(
 }
 
 // Zero n_bytes at addr within buf. CPU: memset. GPU: wrap region as temp tensor + fill 0.
-bool llama_multi_slot_kv_buffer::clear_range(ggml_backend_buffer_t buf, void * addr, uint64_t n_bytes) {
+bool llama_stream_pool_buffer::clear_range(ggml_backend_buffer_t buf, void * addr, uint64_t n_bytes) {
     if (n_bytes == 0) {
         return true;
     }
@@ -247,7 +247,7 @@ bool llama_multi_slot_kv_buffer::clear_range(ggml_backend_buffer_t buf, void * a
     return true;
 }
 
-bool llama_multi_slot_kv_buffer::grow_staged(uint32_t cells) {
+bool llama_stream_pool_buffer::grow_staged(uint32_t cells) {
     if (staged_buf_) {
         return true;  // already have a pending stage
     }
@@ -267,7 +267,7 @@ bool llama_multi_slot_kv_buffer::grow_staged(uint32_t cells) {
     return true;
 }
 
-bool llama_multi_slot_kv_buffer::move_staged() {
+bool llama_stream_pool_buffer::move_staged() {
     if (staged_buf_) {
         return true;  // already have a pending stage
     }
@@ -286,7 +286,7 @@ bool llama_multi_slot_kv_buffer::move_staged() {
     return true;
 }
 
-bool llama_multi_slot_kv_buffer::grow_staged_commit() {
+bool llama_stream_pool_buffer::grow_staged_commit() {
     if (!staged_buf_) {
         return false;
     }
@@ -300,7 +300,7 @@ bool llama_multi_slot_kv_buffer::grow_staged_commit() {
     return true;
 }
 
-bool llama_multi_slot_kv_buffer::grow_staged_commit_retain() {
+bool llama_stream_pool_buffer::grow_staged_commit_retain() {
     if (!staged_buf_) {
         return false;
     }
@@ -320,14 +320,14 @@ bool llama_multi_slot_kv_buffer::grow_staged_commit_retain() {
     return true;
 }
 
-bool llama_multi_slot_kv_buffer::clear_retained_region() {
+bool llama_stream_pool_buffer::clear_retained_region() {
     if (!retained_buf_ || retained_bytes_ == 0) {
         return true;  // nothing retained
     }
     return clear_range(retained_buf_, retained_base_, retained_bytes_);
 }
 
-void llama_multi_slot_kv_buffer::release_retained_region() {
+void llama_stream_pool_buffer::release_retained_region() {
     if (retained_buf_) {
         ggml_backend_buffer_free(retained_buf_);
         retained_buf_   = nullptr;
@@ -336,7 +336,7 @@ void llama_multi_slot_kv_buffer::release_retained_region() {
     }
 }
 
-void llama_multi_slot_kv_buffer::grow_staged_abort() {
+void llama_stream_pool_buffer::grow_staged_abort() {
     if (!staged_buf_) {
         return;
     }
@@ -350,15 +350,15 @@ void llama_multi_slot_kv_buffer::grow_staged_abort() {
 // Multi-device KV allocator implementation
 // ============================================================================
 
-llama_multi_slot_kv_allocator::llama_multi_slot_kv_allocator(
-    const std::map<ggml_backend_buffer_type_t, llama_multi_slot_kv_device_config> & device_configs) {
+llama_stream_pool_allocator::llama_stream_pool_allocator(
+    const std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config> & device_configs) {
     
     for (const auto & [buft, config] : device_configs) {
         devices_[buft] = { buft, config, nullptr };
     }
 }
 
-llama_multi_slot_kv_allocator::~llama_multi_slot_kv_allocator() {
+llama_stream_pool_allocator::~llama_stream_pool_allocator() {
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer) {
             delete dev_state.buffer;
@@ -367,44 +367,44 @@ llama_multi_slot_kv_allocator::~llama_multi_slot_kv_allocator() {
     }
 }
 
-bool llama_multi_slot_kv_allocator::alloc_initial() {
-    fprintf(stderr, "multi-slot-kv: allocating initial KV regions for %zu device(s):\n", devices_.size());
+bool llama_stream_pool_allocator::alloc_initial() {
+    fprintf(stderr, "stream-pool-kv: allocating initial KV regions for %zu device(s):\n", devices_.size());
     size_t total_bytes = 0;
     
     for (auto & [buft, dev_state] : devices_) {
         if (!dev_state.buffer) {
             // Create a buffer instance with the device-specific config
-            llama_multi_slot_kv_config kv_cfg;
+            llama_stream_pool_config kv_cfg;
             kv_cfg.bytes_per_cell = dev_state.config.bytes_per_cell;
             
-            dev_state.buffer = new llama_multi_slot_kv_buffer(buft, kv_cfg);
+            dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg);
             
             // Allocate initial region based on config's initial_cells
             if (!dev_state.buffer->alloc(dev_state.config.initial_cells)) {
-                fprintf(stderr, "multi-slot-kv: FAILED to allocate initial region for device %s\n", 
+                fprintf(stderr, "stream-pool-kv: FAILED to allocate initial region for device %s\n", 
                        ggml_backend_buft_name(buft));
                 return false;
             }
             
             const size_t bytes = dev_state.buffer->bytes_allocated();
             total_bytes += bytes;
-            fprintf(stderr, "multi-slot-kv:   %s: %u cells, %.2f MiB\n",
+            fprintf(stderr, "stream-pool-kv:   %s: %u cells, %.2f MiB\n",
                    ggml_backend_buft_name(buft),
                    dev_state.buffer->cells_allocated(),
                    (double)bytes / (1024.0 * 1024.0));
         }
     }
     
-    fprintf(stderr, "multi-slot-kv: total allocation for this allocator: %.2f MiB\n",
+    fprintf(stderr, "stream-pool-kv: total allocation for this allocator: %.2f MiB\n",
            (double)total_bytes / (1024.0 * 1024.0));
     return true;
 }
 
-bool llama_multi_slot_kv_allocator::ensure_cells(uint32_t cells) {
+bool llama_stream_pool_allocator::ensure_cells(uint32_t cells) {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->grow_to(cells)) {
-            fprintf(stderr, "multi-slot-kv: FAILED to grow device %s buffer to %u cells\n", 
+            fprintf(stderr, "stream-pool-kv: FAILED to grow device %s buffer to %u cells\n", 
                    ggml_backend_buft_name(buft), cells);
             all_ok = false;
         }
@@ -412,7 +412,7 @@ bool llama_multi_slot_kv_allocator::ensure_cells(uint32_t cells) {
     return all_ok;
 }
 
-ggml_backend_buffer_t llama_multi_slot_kv_allocator::get_buffer(ggml_backend_buffer_type_t buft) {
+ggml_backend_buffer_t llama_stream_pool_allocator::get_buffer(ggml_backend_buffer_type_t buft) {
     auto it = devices_.find(buft);
     if (it == devices_.end()) {
         return nullptr; // Unknown device type
@@ -422,13 +422,13 @@ ggml_backend_buffer_t llama_multi_slot_kv_allocator::get_buffer(ggml_backend_buf
 
     // If buffer not yet allocated, allocate initial region
     if (!dev_state.buffer) {
-        llama_multi_slot_kv_config kv_cfg;
+        llama_stream_pool_config kv_cfg;
         kv_cfg.bytes_per_cell = dev_state.config.bytes_per_cell;
         
-        dev_state.buffer = new llama_multi_slot_kv_buffer(buft, kv_cfg);
+        dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg);
         
         if (!dev_state.buffer->alloc(dev_state.config.initial_cells)) {
-            fprintf(stderr, "multi-slot-kv: FAILED to allocate initial region for device %s\n", 
+            fprintf(stderr, "stream-pool-kv: FAILED to allocate initial region for device %s\n", 
                    ggml_backend_buft_name(buft));
             return nullptr;
         }
@@ -437,11 +437,11 @@ ggml_backend_buffer_t llama_multi_slot_kv_allocator::get_buffer(ggml_backend_buf
     return dev_state.buffer->buffer(); // Access the internal buffer via public method
 }
 
-bool llama_multi_slot_kv_allocator::has_device(ggml_backend_buffer_type_t buft) const {
+bool llama_stream_pool_allocator::has_device(ggml_backend_buffer_type_t buft) const {
     return devices_.find(buft) != devices_.end();
 }
 
-size_t llama_multi_slot_kv_allocator::total_bytes() const {
+size_t llama_stream_pool_allocator::total_bytes() const {
     size_t total = 0;
     for (const auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer) {
@@ -451,7 +451,7 @@ size_t llama_multi_slot_kv_allocator::total_bytes() const {
     return total;
 }
 
-uint32_t llama_multi_slot_kv_allocator::cells_allocated() const {
+uint32_t llama_stream_pool_allocator::cells_allocated() const {
     uint32_t min_cells = 0xFFFFFFFF; // Start with max to find minimum
     
     for (const auto & [buft, dev_state] : devices_) {
@@ -466,11 +466,11 @@ uint32_t llama_multi_slot_kv_allocator::cells_allocated() const {
     return (min_cells == 0xFFFFFFFF) ? 0 : min_cells; // Return 0 if no buffers allocated
 }
 
-bool llama_multi_slot_kv_allocator::stage_grow(uint32_t cells) {
+bool llama_stream_pool_allocator::stage_grow(uint32_t cells) {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->grow_staged(cells)) {
-            fprintf(stderr, "multi-slot-kv: FAILED to stage grow device %s to %u cells\n",
+            fprintf(stderr, "stream-pool-kv: FAILED to stage grow device %s to %u cells\n",
                    ggml_backend_buft_name(buft), cells);
             all_ok = false;
         }
@@ -478,11 +478,11 @@ bool llama_multi_slot_kv_allocator::stage_grow(uint32_t cells) {
     return all_ok;
 }
 
-bool llama_multi_slot_kv_allocator::stage_move() {
+bool llama_stream_pool_allocator::stage_move() {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->move_staged()) {
-            fprintf(stderr, "multi-slot-kv: FAILED to stage same-size move on device %s\n",
+            fprintf(stderr, "stream-pool-kv: FAILED to stage same-size move on device %s\n",
                    ggml_backend_buft_name(buft));
             all_ok = false;
         }
@@ -490,33 +490,33 @@ bool llama_multi_slot_kv_allocator::stage_move() {
     return all_ok;
 }
 
-bool llama_multi_slot_kv_allocator::has_staged(ggml_backend_buffer_type_t buft) const {
+bool llama_stream_pool_allocator::has_staged(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     return (it != devices_.end() && it->second.buffer && it->second.buffer->has_staged());
 }
 
-void * llama_multi_slot_kv_allocator::base_old(ggml_backend_buffer_type_t buft) const {
+void * llama_stream_pool_allocator::base_old(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     return (it != devices_.end() && it->second.buffer) ? it->second.buffer->base_old() : nullptr;
 }
 
-void * llama_multi_slot_kv_allocator::base_new(ggml_backend_buffer_type_t buft) const {
+void * llama_stream_pool_allocator::base_new(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     return (it != devices_.end() && it->second.buffer) ? it->second.buffer->base_new() : nullptr;
 }
 
-ggml_backend_buffer_t llama_multi_slot_kv_allocator::buffer_old(ggml_backend_buffer_type_t buft) const {
+ggml_backend_buffer_t llama_stream_pool_allocator::buffer_old(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     return (it != devices_.end() && it->second.buffer) ? it->second.buffer->buffer() : nullptr;
 }
 
-ggml_backend_buffer_t llama_multi_slot_kv_allocator::buffer_new(ggml_backend_buffer_type_t buft) const {
+ggml_backend_buffer_t llama_stream_pool_allocator::buffer_new(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     if (it == devices_.end() || !it->second.buffer) return nullptr;
     return it->second.buffer->staged_buffer();
 }
 
-bool llama_multi_slot_kv_allocator::copy_range(
+bool llama_stream_pool_allocator::copy_range(
         ggml_backend_buffer_type_t buft,
         void * dst_base, const void * src_base, uint64_t n_bytes) {
     auto it = devices_.find(buft);
@@ -525,7 +525,7 @@ bool llama_multi_slot_kv_allocator::copy_range(
             buffer_new(buft), dst_base, buffer_old(buft), src_base, n_bytes);
 }
 
-bool llama_multi_slot_kv_allocator::clear_range(
+bool llama_stream_pool_allocator::clear_range(
         ggml_backend_buffer_type_t buft, void * base_addr, uint64_t n_bytes) {
     auto it = devices_.find(buft);
     if (it == devices_.end() || !it->second.buffer) return false;
@@ -536,12 +536,12 @@ bool llama_multi_slot_kv_allocator::clear_range(
     return it->second.buffer->clear_range(buf, base_addr, n_bytes);
 }
 
-bool llama_multi_slot_kv_allocator::stage_commit() {
+bool llama_stream_pool_allocator::stage_commit() {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && dev_state.buffer->has_staged()) {
             if (!dev_state.buffer->grow_staged_commit()) {
-                fprintf(stderr, "multi-slot-kv: FAILED to commit staged grow on device %s\n",
+                fprintf(stderr, "stream-pool-kv: FAILED to commit staged grow on device %s\n",
                        ggml_backend_buft_name(buft));
                 all_ok = false;
             }
@@ -550,7 +550,7 @@ bool llama_multi_slot_kv_allocator::stage_commit() {
     return all_ok;
 }
 
-void llama_multi_slot_kv_allocator::stage_abort() {
+void llama_stream_pool_allocator::stage_abort() {
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && dev_state.buffer->has_staged()) {
             dev_state.buffer->grow_staged_abort();
@@ -558,12 +558,12 @@ void llama_multi_slot_kv_allocator::stage_abort() {
     }
 }
 
-bool llama_multi_slot_kv_allocator::stage_commit_retain() {
+bool llama_stream_pool_allocator::stage_commit_retain() {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && dev_state.buffer->has_staged()) {
             if (!dev_state.buffer->grow_staged_commit_retain()) {
-                fprintf(stderr, "multi-slot-kv: FAILED to commit staged move on device %s\n",
+                fprintf(stderr, "stream-pool-kv: FAILED to commit staged move on device %s\n",
                        ggml_backend_buft_name(buft));
                 all_ok = false;
             }
@@ -572,17 +572,17 @@ bool llama_multi_slot_kv_allocator::stage_commit_retain() {
     return all_ok;
 }
 
-void * llama_multi_slot_kv_allocator::retained_base(ggml_backend_buffer_type_t buft) const {
+void * llama_stream_pool_allocator::retained_base(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     return (it != devices_.end() && it->second.buffer) ? it->second.buffer->retained_base() : nullptr;
 }
 
-uint64_t llama_multi_slot_kv_allocator::retained_bytes(ggml_backend_buffer_type_t buft) const {
+uint64_t llama_stream_pool_allocator::retained_bytes(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     return (it != devices_.end() && it->second.buffer) ? it->second.buffer->retained_bytes() : 0;
 }
 
-bool llama_multi_slot_kv_allocator::clear_retained_regions() {
+bool llama_stream_pool_allocator::clear_retained_regions() {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->clear_retained_region()) {
@@ -592,7 +592,7 @@ bool llama_multi_slot_kv_allocator::clear_retained_regions() {
     return all_ok;
 }
 
-void llama_multi_slot_kv_allocator::release_retained_regions() {
+void llama_stream_pool_allocator::release_retained_regions() {
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer) {
             dev_state.buffer->release_retained_region();
@@ -600,7 +600,7 @@ void llama_multi_slot_kv_allocator::release_retained_regions() {
     }
 }
 
-uint64_t llama_multi_slot_kv_allocator::bytes_allocated(ggml_backend_buffer_type_t buft) const {
+uint64_t llama_stream_pool_allocator::bytes_allocated(ggml_backend_buffer_type_t buft) const {
     auto it = devices_.find(buft);
     return (it != devices_.end() && it->second.buffer) ? it->second.buffer->bytes_allocated() : 0;
 }

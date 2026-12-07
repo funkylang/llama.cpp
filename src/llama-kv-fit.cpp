@@ -1106,7 +1106,7 @@ static bool kvfit_measure(const char * path,
     // caller's production params — measure what deployment will pay.
     //
     // [FORK] The probe ALWAYS runs as a single-sequence non-unified context,
-    // independent of the CLI mode: in multi-slot mode every slot behaves like one
+    // independent of the CLI mode: in stream mode every slot behaves like one
     // sequence with its own pool, and that is the unit the per-cell rates and the
     // solved n_ctx refer to. Measuring an N-sequence pool would conflate slot pools
     // into one context and skew the compute-buffer rate for the real layout.
