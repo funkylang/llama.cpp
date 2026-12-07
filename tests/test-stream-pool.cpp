@@ -1,8 +1,8 @@
-// CPU unit test for llama_multi_slot_kv_buffer (multi-slot-mode non-VMM allocator).
+// CPU unit test for llama_stream_pool_buffer (stream pool non-VMM allocator).
 // Verifies allocation rounding, data preservation across grow_to, pointer behaviour,
 // and usage tracking on the CPU backend.
 
-#include "../src/llama-multi-slot.h"
+#include "../src/llama-stream-pool.h"
 #include <ggml-backend.h>
 
 #include <cassert>
@@ -32,13 +32,13 @@ int main() {
 
     const uint64_t bytes_per_cell   = 1024;          // pretend 1 KiB per token
     const uint32_t multiple         = 8;             // small multiple for the test (design: 8192)
-    llama_multi_slot_kv_config cfg;
+    llama_stream_pool_config cfg;
     cfg.bytes_per_cell       = bytes_per_cell;
     cfg.alloc_multiple_cells = multiple;
 
     // ---- Test 1: basic alloc rounds up to the multiple ----
     {
-        llama_multi_slot_kv_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg);
         bool ok = kv.alloc(5);  // needs round_up(5,8)=8 cells
         CHECK(ok, "alloc(5) succeeds");
         CHECK(kv.base() != nullptr, "base() non-null after alloc");
@@ -49,7 +49,7 @@ int main() {
 
     // ---- Test 2: grow_to preserves data (Tier 1 path) ----
     {
-        llama_multi_slot_kv_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg);
         CHECK(kv.alloc(8), "alloc(8) ok");
         uint8_t * p0 = (uint8_t *) kv.base();
 
@@ -75,7 +75,7 @@ int main() {
 
     // ---- Test 3: grow_to that already fits is a no-op (no realloc, stable pointer) ----
     {
-        llama_multi_slot_kv_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg);
         CHECK(kv.alloc(16), "alloc(16) ok");
         kv.set_cells_used(4);
         fill_pattern((uint8_t *) kv.base(), kv.bytes_used(), 9);
@@ -89,7 +89,7 @@ int main() {
 
     // ---- Test 4: repeated growth with data integrity each step ----
     {
-        llama_multi_slot_kv_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg);
         CHECK(kv.alloc(8), "alloc(8) ok for multi-growth test");
         // keep 2 cells of meaningful data alive across several grows
         kv.set_cells_used(2);
@@ -113,7 +113,7 @@ int main() {
 
     // ---- Test 5: bytes_used reflects set_cells_used ----
     {
-        llama_multi_slot_kv_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg);
         CHECK(kv.alloc(8), "alloc ok");
         kv.set_cells_used(3);
         CHECK(kv.bytes_used() == 3u * bytes_per_cell, "bytes_used == 3*cell_size after set_cells_used(3)");
@@ -121,13 +121,13 @@ int main() {
 
     // ---- Test 6: alloc with zero config fails gracefully ----
     {
-        llama_multi_slot_kv_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg);
         bool ok = kv.alloc(0);
         CHECK(!ok, "alloc(0) returns false");
     }
 
     if (g_failures == 0) {
-        std::printf("\nAll multi-slot KV buffer tests passed.\n");
+        std::printf("\nAll stream pool KV buffer tests passed.\n");
         return 0;
     } else {
         std::printf("\n%d test(s) FAILED\n", g_failures);

@@ -445,7 +445,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
-llama_build_and_test(test-multi-slot.cpp  LABEL behavior  LINK llama)
+llama_build_and_test(test-stream-pool.cpp  LABEL behavior  LINK llama)
 llama_build_and_test(test-active-memory.cpp  LABEL behavior  LINK llama)
 llama_build_and_test(test-kv-alloc.cpp  LABEL behavior  LINK llama)
 llama_build_and_test(test-kv-alloc-resize.cpp  LABEL behavior  LINK llama)

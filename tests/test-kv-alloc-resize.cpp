@@ -1,18 +1,18 @@
-// CPU test for dynamic KV growth via resize_kv() (multi-slot mode).
+// CPU test for dynamic KV growth via resize_kv() (stream pool mode).
 //
 // Requires a model path as the first argument; skips cleanly if none is given.
 // This is the correctness gate for the layer-major migration + tallocr-replacement
 // in llama_kv_cache::resize_kv(). A wrong offset/padding computation here would
 // silently corrupt KV data, so the test checks byte-level continuity across a grow.
 //
-// Mirrors production multi-slot usage: create an external-allocator-backed memory,
+// Mirrors production stream pool usage: create an external-allocator-backed memory,
 // make it the context's active memory (abandoning the auto-created one), decode into
 // it at explicit positions, then grow it mid-stream via resize_kv() and verify
 // byte-level continuity + re-decode.
 
 #include <llama.h>
 #include "../src/llama-kv-cache.h"
-#include "../src/llama-multi-slot.h"
+#include "../src/llama-stream-pool.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -75,7 +75,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(alloc_handle);
+    auto * alloc = static_cast<llama_stream_pool_allocator *>(alloc_handle);
     ggml_backend_buffer_t small_buf = alloc->get_buffer(ggml_backend_cpu_buffer_type());
     CHECK(small_buf != nullptr, "allocator has a CPU buffer");
     if (!small_buf) {
@@ -85,7 +85,7 @@ int main(int argc, char ** argv) {
     const size_t   small_size  = ggml_backend_buffer_get_size(small_buf);
 
     // Create the external-allocator-backed memory and make it ACTIVE. This abandons the
-    // context's auto-created memory (as production multi-slot mode does per slot).
+    // context's auto-created memory (as production stream pool mode does per slot).
     llama_memory_t mem = llama_memory_create_with_alloc(ctx, alloc_handle);
     CHECK(mem != nullptr, "secondary memory created with allocator");
     if (!mem) {

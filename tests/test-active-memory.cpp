@@ -1,4 +1,4 @@
-// CPU test for llama_context_set_active_memory (multi-slot mode, direction B).
+// CPU test for llama_context_set_active_memory (stream pool mode, direction B).
 //
 // Requires a model path as the first argument; skips cleanly if none is given
 // (so it does not break CI on machines without models). Michael verifies on rocky2.

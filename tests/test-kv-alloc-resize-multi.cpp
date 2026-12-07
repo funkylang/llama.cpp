@@ -1,6 +1,6 @@
 // CPU test: KV migration across resize_kv() in NON-UNIFIED (multi-stream) mode.
 //
-// The single-stream test (test-kv-alloc-resize.cpp) passes, but production multi-slot
+// The single-stream test (test-kv-alloc-resize.cpp) passes, but production stream pool
 // runs with n_seq_max>1 corrupt streams >= 1 after a grow. This test fills all three
 // streams at distinct positions, grows the pool, and verifies byte-level continuity
 // per stream (each stream s lives at offset s*nb[2] in the storage tensor).
@@ -9,7 +9,7 @@
 
 #include <llama.h>
 #include "../src/llama-kv-cache.h"
-#include "../src/llama-multi-slot.h"
+#include "../src/llama-stream-pool.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -65,7 +65,7 @@ int main(int argc, char ** argv) {
     CHECK(alloc_handle != nullptr, "external KV allocator created");
     if (!alloc_handle) return 1;
 
-    auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(alloc_handle);
+    auto * alloc = static_cast<llama_stream_pool_allocator *>(alloc_handle);
     ggml_backend_buffer_t small_buf = alloc->get_buffer(ggml_backend_cpu_buffer_type());
     const uint8_t * small_base = static_cast<const uint8_t *>(ggml_backend_buffer_get_base(small_buf));
     const size_t   small_size  = ggml_backend_buffer_get_size(small_buf);

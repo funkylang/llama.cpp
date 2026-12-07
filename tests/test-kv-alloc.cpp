@@ -1,4 +1,4 @@
-// CPU test for kv_alloc threading through create_memory() (multi-slot mode).
+// CPU test for kv_alloc threading through create_memory() (stream pool mode).
 //
 // Requires a model path as the first argument; skips cleanly if none is given.
 // Uses a dense model (stories15M) to exercise the default llama_kv_cache path and
@@ -9,12 +9,12 @@
 //   2. A secondary memory created with that allocator reports uses_external_buffers().
 //   3. The memory's K storage tensor data physically lies inside the allocator's buffer.
 //
-// This proves item-1 of the multi-slot plan: kv_alloc is threaded through create_memory
+// This proves item-1 of the stream pool plan: kv_alloc is threaded through create_memory
 // and consumed, so a memory built with an external allocator really uses its buffers.
 
 #include <llama.h>
 #include "../src/llama-kv-cache.h"
-#include "../src/llama-multi-slot.h"
+#include "../src/llama-stream-pool.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -63,7 +63,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    auto * alloc = static_cast<llama_multi_slot_kv_allocator *>(alloc_handle);
+    auto * alloc = static_cast<llama_stream_pool_allocator *>(alloc_handle);
 
     // This test runs on the CPU backend; capture the allocator's CPU buffer.
     ggml_backend_buffer_t ext_buf = alloc->get_buffer(ggml_backend_cpu_buffer_type());
