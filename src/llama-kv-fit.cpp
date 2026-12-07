@@ -910,10 +910,11 @@ static bool kvfit_verify_plan(const char * path,
     LLAMA_LOG_PLANNING("\n      verification run: context size = %u\n", (unsigned)n_cells_planned);
 
     llama_context_params cp = *cparams_base;
-    // Verify in the shape production runs: n_ctx is the TOTAL pool size in both
-    // modes — unified shares it across sequences, non-unified carves it into
-    // n_seq_max slices itself (n_ctx_seq = PAD(n_ctx / n_seq_max)).
-    cp.kv_unified = cparams_base->kv_unified;
+    // [FORK] Verify in the same single-sequence non-unified unit kv-fit measures with,
+    // independent of the CLI mode (the production switch to the desired mode happens
+    // after measurement). n_ctx is the TOTAL pool size for that unit.
+    cp.kv_unified = false;
+    cp.n_seq_max  = 1;
     cp.n_ctx      = n_cells_planned;
     cp.n_kv_cache = 0;   // pool follows n_ctx in both modes
 
@@ -1101,21 +1102,21 @@ static bool kvfit_measure(const char * path,
     // measurement context at a common deployment size. n_kv_cache stays 0 with
     // kv_unified: the pool is then PAD(n_ctx) cells — its size is subtracted in
     // the decomposition below, so it no longer skews the shader overhead.
-    // Deployment shape (batch sizes, KV types, streams, rollback rows) comes
-    // from the caller's production params — measure what deployment will pay.
+    // Deployment shape (batch sizes, KV types, rollback rows) comes from the
+    // caller's production params — measure what deployment will pay.
+    //
+    // [FORK] The probe ALWAYS runs as a single-sequence non-unified context,
+    // independent of the CLI mode: in multi-slot mode every slot behaves like one
+    // sequence with its own pool, and that is the unit the per-cell rates and the
+    // solved n_ctx refer to. Measuring an N-sequence pool would conflate slot pools
+    // into one context and skew the compute-buffer rate for the real layout.
     llama_context_params cp = *cparams;
-    const bool kv_unified_measure = cparams->kv_unified;
-    // probe_cells is PER-SEQUENCE in non-unified mode: the runtime carves n_ctx into
-    // n_seq_max slices (n_ctx_seq = PAD(n_ctx / n_seq_max)) and the warmup prompt
-    // (~5.8K tokens) must fit ONE sequence — a 16384-total pool with n_seq_max > 3
-    // overflowed it (decode failed at token 4096). With kv_unified all sequences
-    // share the pool, so per-sequence == total and the product is a no-op there.
     const uint32_t probe_cells = 16384;
-    const uint32_t n_seq_max_measure = kv_unified_measure ? 1u : std::max(1u, cp.n_seq_max);
-    cp.kv_unified = kv_unified_measure;
-    cp.n_ctx      = probe_cells * n_seq_max_measure;
+    cp.kv_unified = false;
+    cp.n_seq_max  = 1;
+    cp.n_ctx      = probe_cells;
     cp.n_kv_cache = 0;
-    const uint32_t n_ctx_measure = probe_cells * n_seq_max_measure;   // ACTUAL total pool cells (decomposition input)
+    const uint32_t n_ctx_measure = probe_cells;   // ACTUAL total pool cells (decomposition input)
 
     std::vector<int32_t> prompt_tokens(strlen(WARMUP_TEXT) + 8);
     const int n_tok = llama_tokenize(
