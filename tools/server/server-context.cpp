@@ -4081,23 +4081,35 @@ private:
             }
 
             int64_t n_queued = 0;
-            int n_slots_queued = 0;
+            std::vector<int> queued_ids;
             for (auto & slot : slots) {
                 if (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
                     if (slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
                         const int64_t q = std::max(0, slot.task->n_tokens() - slot.prompt.n_tokens());
                         n_queued += q;
                         if (q > 0) {
-                            ++n_slots_queued;
+                            queued_ids.push_back(slot.id);
                         }
                     }
                 }
             }
 
-            char queue_info[80] = "";
+            char queue_info[160] = "";
             if (n_queued > 0) {
-                snprintf(queue_info, sizeof(queue_info), " (%lld tokens queued in %d slot%s)",
-                         (long long) n_queued, n_slots_queued, n_slots_queued == 1 ? "" : "s");
+                std::sort(queued_ids.begin(), queued_ids.end());
+                if (queued_ids.size() == 1) {
+                    snprintf(queue_info, sizeof(queue_info), " (%lld tokens queued in slot #%d)",
+                             (long long) n_queued, queued_ids[0]);
+                } else {
+                    std::string ids;
+                    for (int id : queued_ids) {
+                        char one[16];
+                        snprintf(one, sizeof(one), "%s#%d", ids.empty() ? "" : " ", id);
+                        ids += one;
+                    }
+                    snprintf(queue_info, sizeof(queue_info), " (%lld tokens queued in %zu slots (%s))",
+                             (long long) n_queued, queued_ids.size(), ids.c_str());
+                }
             }
             char slot_desc[128];
             if (n_slots_in_batch == 1) {
@@ -4611,6 +4623,7 @@ private:
                                     SLT_INF(slot, "stream: completion request #%d\n", sp.n_completions);
 
                                     if (sp.n_completions >= 2) {
+                                        SLT_INF(slot, "stream: relocating KV for slot #%d\n", sp.sched_current);
                                         const bool moved = llama_memory_kv_pure_move(slot.ctx_tgt, slot_mem);
                                         SLT_INF(slot, "stream: KV pool relocated on completion #%d: %s\n",
                                                 sp.n_completions, moved ? "done" : "FAILED");

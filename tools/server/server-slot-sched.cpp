@@ -436,7 +436,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             if (slot.prompt->n_tokens() > 0) {
-                SLT_INF(slot, "selected slot by prompt_cache_key, n_tokens = %d\n", (int) slot.prompt->n_tokens());
+                SLT_INF(slot, "selected slot #%d by prompt_cache_key, n_tokens = %d\n", slot.id, (int) slot.prompt->n_tokens());
 
                 if (pc_instr_enabled()) {
                     SRV_INF("PCACHE_KEY slot=%d key=%s\n", slot.id, task.prompt_cache_key.c_str());
