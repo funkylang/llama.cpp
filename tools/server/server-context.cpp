@@ -1450,6 +1450,12 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        // multi-slot mode: skip internal KV allocation (kvfit already completed, so safe)
+        if (params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT || 
+            params_base.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM) {
+            params_base.no_internal_kv_alloc = true;
+        }
+
         llama_init = common_init_from_params(params_base);
 
         model_tgt = llama_init->model();

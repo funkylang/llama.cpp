@@ -4,4 +4,4 @@
 // updated on every fork commit with the ACTUAL current time at update (strict ordering);
 // printed as the first startup message of llama-server so the running build can be identified
 
-static const char * FORK_VERSION = "2026-12-07 12:30:00 Multi-slot: skip internal KV allocation when using external allocators";
+static const char * FORK_VERSION = "2026-12-07 13:05:00 Fix: no_internal_kv_alloc only for server contexts (not kvfit)";
