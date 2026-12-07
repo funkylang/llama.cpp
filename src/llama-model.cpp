@@ -3038,6 +3038,11 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
+    // multi-slot mode: don't allocate internal KV cache (use external allocators only)
+    if (cparams.no_internal_kv_alloc) {
+        return nullptr;
+    }
+
     // explicit physical KV pool size (--kv-cache-size), unified mode only: the shared pool may be
     // larger than the per-sequence limit while n_ctx_seq keeps its per-sequence semantics
     const uint32_t attn_kv_size = (cparams.kv_unified && params.n_kv_cache > 0) ?

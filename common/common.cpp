@@ -1780,6 +1780,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_unified        = params.kv_unified;
     cparams.n_kv_cache      = params.n_kv_cache;
 
+    // multi-slot mode: skip internal KV cache allocation (use external allocators only)
+    cparams.no_internal_kv_alloc = (params.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT || 
+                                   params.kv_cache_mode == COMMON_KV_CACHE_MODE_MULTI_SLOT_VMM);
+
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
