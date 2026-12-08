@@ -1494,7 +1494,7 @@ bool llama_kv_cache::pure_move_kv() {
 
     for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
         if (kv_alloc_->buffer_new(buft)) {
-            LLAMA_LOG_ERROR("[KV-MALLOC] device=%s: base=%p size=%llu bytes\n",
+            LLAMA_LOG_WARN("[KV-MALLOC] device=%s: %p (%llu bytes)\n",
                             ggml_backend_buft_name(buft),
                             kv_alloc_->base_new(buft),
                             (unsigned long long)kv_alloc_->bytes_allocated(buft));
@@ -1642,7 +1642,7 @@ bool llama_kv_cache::pure_move_kv() {
         return false;
     }
     const int64_t move_ms = (ggml_time_us() - t_move_us) / 1000;
-    LLAMA_LOG_ERROR("[KV-MOVE] parallel: %zu tensors, %llu bytes in %lld ms (%.1f GB/s)\n",
+    LLAMA_LOG_WARN("[KV-MOVE] parallel: %zu tensors, %llu bytes in %lld ms (%.1f GB/s)\n",
                     ops.size(), (unsigned long long)total_bytes, (long long)move_ms,
                     total_bytes ? double(total_bytes) / 1e9 / (double(move_ms) / 1e3) : 0.0);
 
@@ -1655,21 +1655,18 @@ bool llama_kv_cache::pure_move_kv() {
     }
 
     for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
-        const ggml_tensor * first = ggml_get_first_tensor(ctx.get());
-        if (first && first->view_src == nullptr && ggml_nelements(first) > 0) {
-            LLAMA_LOG_ERROR("[KV-MOVE] device=%s: old base=%p (%llu bytes, freed), new base=%p, tensor '%s' now at %p\n",
+        if (kv_alloc_->retained_base(buft)) {
+            LLAMA_LOG_WARN("[KV-MOVE] device=%s: %p -> %p (%llu bytes)\n",
                             ggml_backend_buft_name(buft),
                             kv_alloc_->retained_base(buft),
-                            (unsigned long long)kv_alloc_->retained_bytes(buft),
                             kv_alloc_->base_new(buft),
-                            first->name,
-                            (const void *)first->data);
+                            (unsigned long long)kv_alloc_->retained_bytes(buft));
         }
     }
 
     for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
         if (kv_alloc_->retained_base(buft)) {
-            LLAMA_LOG_ERROR("[KV-FREE] device=%s: base=%p size=%llu bytes\n",
+            LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
                             ggml_backend_buft_name(buft),
                             kv_alloc_->retained_base(buft),
                             (unsigned long long)kv_alloc_->retained_bytes(buft));

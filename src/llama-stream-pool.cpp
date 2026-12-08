@@ -1,4 +1,5 @@
 #include "llama-stream-pool.h"
+#include "llama-impl.h"
 
 #include <cstdint>
 #include <cstring>
@@ -388,10 +389,10 @@ bool llama_stream_pool_allocator::alloc_initial() {
             
             const size_t bytes = dev_state.buffer->bytes_allocated();
             total_bytes += bytes;
-            fprintf(stderr, "stream-pool-kv:   %s: %u cells, %.2f MiB\n",
-                   ggml_backend_buft_name(buft),
-                   dev_state.buffer->cells_allocated(),
-                   (double)bytes / (1024.0 * 1024.0));
+            LLAMA_LOG_WARN("[KV-MALLOC] device=%s: %p (%llu bytes)\n",
+                           ggml_backend_buft_name(buft),
+                           dev_state.buffer->base_old(),
+                           (unsigned long long)bytes);
         }
     }
     

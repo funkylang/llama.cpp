@@ -4623,7 +4623,7 @@ private:
                                     SLT_INF(slot, "stream: completion request #%d\n", sp.n_completions);
 
                                     if (sp.n_completions >= 2) {
-                                        SLT_INF(slot, "stream: relocating KV for slot #%d\n", sp.sched_current);
+                                        SLT_WRN(slot, "stream: relocating KV for slot #%d\n", sp.sched_current);
                                         const bool moved = llama_memory_kv_pure_move(slot.ctx_tgt, slot_mem);
                                         SLT_INF(slot, "stream: KV pool relocated on completion #%d: %s\n",
                                                 sp.n_completions, moved ? "done" : "FAILED");
