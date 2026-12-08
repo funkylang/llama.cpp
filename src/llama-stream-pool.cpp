@@ -369,7 +369,7 @@ llama_stream_pool_allocator::~llama_stream_pool_allocator() {
 }
 
 bool llama_stream_pool_allocator::alloc_initial() {
-    fprintf(stderr, "stream-pool-kv: allocating initial KV regions for %zu device(s):\n", devices_.size());
+    LLAMA_LOG_WARN( "stream-pool-kv: allocating initial KV regions for %zu device(s):\n", devices_.size());
     size_t total_bytes = 0;
     
     for (auto & [buft, dev_state] : devices_) {
@@ -382,7 +382,7 @@ bool llama_stream_pool_allocator::alloc_initial() {
             
             // Allocate initial region based on config's initial_cells
             if (!dev_state.buffer->alloc(dev_state.config.initial_cells)) {
-                fprintf(stderr, "stream-pool-kv: FAILED to allocate initial region for device %s\n", 
+                LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to allocate initial region for device %s\n", 
                        ggml_backend_buft_name(buft));
                 return false;
             }
@@ -396,7 +396,7 @@ bool llama_stream_pool_allocator::alloc_initial() {
         }
     }
     
-    fprintf(stderr, "stream-pool-kv: total allocation for this allocator: %.2f MiB\n",
+    LLAMA_LOG_WARN( "stream-pool-kv: total allocation for this allocator: %.2f MiB\n",
            (double)total_bytes / (1024.0 * 1024.0));
     return true;
 }
@@ -405,7 +405,7 @@ bool llama_stream_pool_allocator::ensure_cells(uint32_t cells) {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->grow_to(cells)) {
-            fprintf(stderr, "stream-pool-kv: FAILED to grow device %s buffer to %u cells\n", 
+            LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to grow device %s buffer to %u cells\n", 
                    ggml_backend_buft_name(buft), cells);
             all_ok = false;
         }
@@ -429,7 +429,7 @@ ggml_backend_buffer_t llama_stream_pool_allocator::get_buffer(ggml_backend_buffe
         dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg);
         
         if (!dev_state.buffer->alloc(dev_state.config.initial_cells)) {
-            fprintf(stderr, "stream-pool-kv: FAILED to allocate initial region for device %s\n", 
+            LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to allocate initial region for device %s\n", 
                    ggml_backend_buft_name(buft));
             return nullptr;
         }
@@ -471,7 +471,7 @@ bool llama_stream_pool_allocator::stage_grow(uint32_t cells) {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->grow_staged(cells)) {
-            fprintf(stderr, "stream-pool-kv: FAILED to stage grow device %s to %u cells\n",
+            LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to stage grow device %s to %u cells\n",
                    ggml_backend_buft_name(buft), cells);
             all_ok = false;
         }
@@ -483,7 +483,7 @@ bool llama_stream_pool_allocator::stage_move() {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->move_staged()) {
-            fprintf(stderr, "stream-pool-kv: FAILED to stage same-size move on device %s\n",
+            LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to stage same-size move on device %s\n",
                    ggml_backend_buft_name(buft));
             all_ok = false;
         }
@@ -551,7 +551,7 @@ bool llama_stream_pool_allocator::parallel_copy(
         auto it = devices_.find(op.buft);
         if (it == devices_.end() || !it->second.buffer || !op.n_bytes ||
             !it->second.buffer->has_staged()) {
-            fprintf(stderr, "stream-pool-kv: parallel_copy: invalid op on %s\n",
+            LLAMA_LOG_ERROR( "stream-pool-kv: parallel_copy: invalid op on %s\n",
                    ggml_backend_buft_name(op.buft));
             return false;
         }
@@ -576,7 +576,7 @@ bool llama_stream_pool_allocator::parallel_copy(
         auto it = devices_.find(op.buft);
         if (it == devices_.end() || !it->second.buffer || !op.n_bytes ||
             !it->second.buffer->has_staged()) {
-            fprintf(stderr, "stream-pool-kv: parallel_copy: invalid clear op on %s\n",
+            LLAMA_LOG_ERROR( "stream-pool-kv: parallel_copy: invalid clear op on %s\n",
                    ggml_backend_buft_name(op.buft));
             return false;
         }
@@ -610,7 +610,7 @@ bool llama_stream_pool_allocator::parallel_copy(
         } else {
             // CPU or unconfigured backend: synchronous copy for this op.
             if (!it->second.buffer->copy_range(buf_new, op.dst_base, buf_old, op.src_base, op.n_bytes)) {
-                fprintf(stderr, "stream-pool-kv: parallel_copy sync copy failed on %s (%llu bytes)\n",
+                LLAMA_LOG_ERROR( "stream-pool-kv: parallel_copy sync copy failed on %s (%llu bytes)\n",
                        ggml_backend_buft_name(op.buft), (unsigned long long)op.n_bytes);
                 ok = false;
                 break;
@@ -632,7 +632,7 @@ bool llama_stream_pool_allocator::stage_commit() {
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && dev_state.buffer->has_staged()) {
             if (!dev_state.buffer->grow_staged_commit()) {
-                fprintf(stderr, "stream-pool-kv: FAILED to commit staged grow on device %s\n",
+                LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to commit staged grow on device %s\n",
                        ggml_backend_buft_name(buft));
                 all_ok = false;
             }
@@ -654,7 +654,7 @@ bool llama_stream_pool_allocator::stage_commit_retain() {
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && dev_state.buffer->has_staged()) {
             if (!dev_state.buffer->grow_staged_commit_retain()) {
-                fprintf(stderr, "stream-pool-kv: FAILED to commit staged move on device %s\n",
+                LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to commit staged move on device %s\n",
                        ggml_backend_buft_name(buft));
                 all_ok = false;
             }
