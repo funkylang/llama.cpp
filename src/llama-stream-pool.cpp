@@ -268,6 +268,26 @@ bool llama_stream_pool_buffer::grow_staged(uint32_t cells) {
     return true;
 }
 
+bool llama_stream_pool_buffer::stage_resize(uint32_t cells) {
+    if (staged_buf_) {
+        return true;  // already have a pending stage
+    }
+    const uint64_t needed = round_up((uint64_t)cells, config_.alloc_multiple_cells);
+    if (needed == cells_allocated_) {
+        return true;  // exact match — nothing to stage; caller checks has_staged()
+    }
+    const size_t nbytes = size_t(needed) * config_.bytes_per_cell;
+
+    ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft_, nbytes);
+    if (!new_buf) {
+        return false;
+    }
+    staged_buf_   = new_buf;
+    staged_base_  = ggml_backend_buffer_get_base(new_buf);
+    staged_cells_ = (uint32_t)needed;
+    return true;
+}
+
 bool llama_stream_pool_buffer::move_staged() {
     if (staged_buf_) {
         return true;  // already have a pending stage
@@ -472,6 +492,18 @@ bool llama_stream_pool_allocator::stage_grow(uint32_t cells) {
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->grow_staged(cells)) {
             LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to stage grow device %s to %u cells\n",
+                   ggml_backend_buft_name(buft), cells);
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+bool llama_stream_pool_allocator::stage_resize(uint32_t cells) {
+    bool all_ok = true;
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && !dev_state.buffer->stage_resize(cells)) {
+            LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to stage resize device %s to %u cells\n",
                    ggml_backend_buft_name(buft), cells);
             all_ok = false;
         }

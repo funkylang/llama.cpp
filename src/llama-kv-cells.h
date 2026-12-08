@@ -138,6 +138,25 @@ public:
         }
     }
 
+    // shrink the capacity to n cells: the inverse of grow for dynamic KV cache resizing.
+    // Only valid when no live cells exist at or above index n (checked by the caller).
+    // Cells beyond n are simply dropped; metadata in pos/ext/shift/seq is preserved
+    // for indices < n.
+    void shrink_to(uint32_t n) {
+        assert(n <= pos.size());
+
+        pos.resize  (n);
+        ext.resize  (n);
+        shift.resize(n);
+        seq.resize  (n);
+
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (!seq_bits[s].empty()) {   // lazily allocated on first use - keep that invariant
+                seq_bits[s].resize((n + 63)/64);
+            }
+        }
+    }
+
     bool is_empty(uint32_t i) const {
         assert(i < pos.size());
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);

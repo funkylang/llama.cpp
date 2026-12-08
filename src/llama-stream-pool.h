@@ -34,6 +34,11 @@ struct llama_stream_pool_config {
 
     // grow allocations in multiples of this many cells (rounded up)
     uint32_t alloc_multiple_cells = 8192;
+
+    // Round cells up to the allocation multiple.
+    static inline uint64_t round_up_cells(uint64_t cells, uint32_t multiple) {
+        return (cells + multiple - 1) / multiple * multiple;
+    }
 };
 
 class llama_stream_pool_buffer {
@@ -55,6 +60,16 @@ public:
     // existing data is preserved. returns false only if even CPU evacuation could not
     // provide the new size (effectively out of memory).
     bool grow_to(uint32_t cells);
+
+    // resize so exactly 'cells' tokens fit (rounded up to the allocation multiple).
+    // Works for both grow and shrink: stages a buffer of the new rounded size, preserving
+    // existing data. Returns true on success or if already at the requested size.
+    bool stage_resize(uint32_t cells);
+
+    // The number of cells that would be allocated for 'cells' tokens (rounded up).
+    uint64_t rounded_cells(uint32_t cells) const {
+        return llama_stream_pool_config::round_up_cells((uint64_t)cells, config_.alloc_multiple_cells);
+    }
 
     // stable base pointer for the current allocation (null before alloc())
     void * base() const { return base_; }
@@ -219,6 +234,10 @@ public:
     // Stage a larger allocation on every device (both old+new buffers stay live). True on success
     // (or already large enough). Consumer checks has_staged(buft) to see if a stage is pending.
     bool     stage_grow(uint32_t cells);
+
+    // Stage a resize (grow or shrink) on every device based on rounded allocation size.
+    // Both old+new buffers stay live until commit/abort. True on success or exact match.
+    bool     stage_resize(uint32_t cells);
 
     // Enqueue ALL ops asynchronously on each device's backend stream — no syncs in between, so
     // every device migrates concurrently (each backend runs on its own stream). Synchronizes
