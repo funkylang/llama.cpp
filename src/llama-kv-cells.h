@@ -120,6 +120,24 @@ public:
         reset();
     }
 
+    // grow the capacity WITHOUT touching existing cell state (dynamic KV cache resizing):
+    // live cells keep their indices, pos/ext/seq metadata and seq_pos trackers. The new
+    // cells are padded empty exactly like resize()/reset() would initialize them.
+    void grow(uint32_t n) {
+        assert(n >= pos.size());
+
+        pos.resize  (n, -1);
+        ext.resize  (n);            // default init: x = y = 0, tok = NULL
+        shift.resize(n, 0);
+        seq.resize  (n);            // empty bitsets
+
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (!seq_bits[s].empty()) {   // lazily allocated on first use - keep that invariant
+                seq_bits[s].resize((n + 63)/64, 0);
+            }
+        }
+    }
+
     bool is_empty(uint32_t i) const {
         assert(i < pos.size());
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);

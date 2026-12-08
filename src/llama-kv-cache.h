@@ -170,6 +170,7 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
 
     // fork stream: true when this cache's KV buffers were placed in an externally-owned
     // buffer (llama_stream_pool_allocator) instead of being allocated internally. The buffers
