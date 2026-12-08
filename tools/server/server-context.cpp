@@ -76,14 +76,10 @@ struct stream_mode_state {
     // Per-slot memories (one per server_slot), using public API type
     std::vector<llama_memory_t> slot_memories;
 
-    // MTP (draft) context backing — same shape as above, created via the same common
-    // helper so the draft/MTP context is relocated per prompt too.
+    // MTP (draft) context backing — same shape as above, created and sized in lockstep
+    // via the same common helper so draft pools track the main pools.
     std::vector<std::unique_ptr<llama_stream_pool_allocator>> allocators_dft;
     std::vector<llama_memory_t> slot_memories_dft;
-
-    // TEST VERSION: counts completion requests; the 2nd one triggers a KV pure move
-    // (relocation to a fresh same-size buffer) to validate the pointer-update path.
-    int32_t n_completions = 0;
 
     // Current active slot index (for tracking which memory is bound)
     int32_t active_slot = -1;
@@ -95,20 +91,32 @@ struct stream_mode_state {
     int32_t sched_current = -1;   // locked slot, or -1 when none
 };
 
+// Stream pool admission sizing: cells required for a prompt = round_up(prompt + headroom, chunk).
+// Used both when a stream's pools are first created and when later prompts outgrow them; the
+// decode path grows in the same chunks if generation exhausts the pool.
+static uint32_t stream_pool_required_cells(uint32_t n_prompt) {
+    const uint32_t n_headroom   = 4096;
+    const uint32_t n_alloc_mult = LLAMA_STREAM_POOL_MIN_CELLS; // 8192
+    return (((n_prompt + n_headroom) + n_alloc_mult - 1) / n_alloc_mult) * n_alloc_mult;
+}
+
 // Stream mode: create the KV backing (one allocator + one memory) for a single slot,
-// lazily on its first assignment. Backs both the main and the draft/MTP context in lockstep so
-// their pools move together per prompt. The allocators are sized from each context's persisted
-// bytes-per-cell (independent of any live pool — realloc-NULL style), so they can be created
-// after the internal measurement pool has been released. `sp` vectors must already be resized;
-// a non-null slot_memories[i] means that slot is already backed (nothing to do).
+// lazily on its first assignment. Backs both the main and the draft/MTP context in lockstep
+// with capacity taken from the stream's initial prompt (n_cells, see
+// stream_pool_required_cells); pools only ever grow afterwards. The allocators are sized from
+// each context's persisted bytes-per-cell (independent of any live pool — realloc-NULL style),
+// so they can be created after the internal measurement pool has been released. `sp` vectors
+// must already be resized; a non-null slot_memories[i] means that slot is already backed
+// (nothing to do).
 static bool stream_pool_ensure_slot_backing(
         llama_context * ctx_tgt,
         llama_context * ctx_dft,
                     int i_slot,
+            uint32_t n_cells,
                 stream_mode_state & sp) {
     // main context backing
     if (!sp.slot_memories[i_slot]) {
-        void * handle = llama_context_create_kv_allocator(ctx_tgt, llama_n_ctx_seq(ctx_tgt));
+        void * handle = llama_context_create_kv_allocator(ctx_tgt, n_cells);
         if (!handle) {
             SRV_ERR("stream: failed to create KV allocator for slot %d\n", i_slot);
             return false;
@@ -130,7 +138,7 @@ static bool stream_pool_ensure_slot_backing(
 
     // draft/MTP context backing (lockstep; skipped when there is no independent draft KV)
     if (ctx_dft && i_slot < (int32_t)sp.slot_memories_dft.size() && !sp.slot_memories_dft[i_slot]) {
-        void * handle = llama_context_create_kv_allocator(ctx_dft, llama_n_ctx_seq(ctx_dft));
+        void * handle = llama_context_create_kv_allocator(ctx_dft, n_cells);
         if (!handle) {
             SRV_INF("stream: draft has no independent KV cache for slot %d - skipping\n", i_slot);
             return true;
@@ -3991,7 +3999,10 @@ private:
             // Lazily create this slot's KV backing on its first assignment: allocator + memory
             // from the context's persisted bytes-per-cell, main and draft in lockstep. The
             // internal measurement pools were released at init, so this is the only VRAM held.
-            if (!stream_pool_ensure_slot_backing(ctx_tgt, ctx_dft, sp.sched_current, sp)) {
+            // Initial capacity comes from THIS stream's prompt (has_live_work guarantees a task);
+            // later prompts or long generations grow the pools in 8192-cell chunks.
+            const uint32_t n_cells = stream_pool_required_cells(slots[sp.sched_current].task->n_tokens());
+            if (!stream_pool_ensure_slot_backing(ctx_tgt, ctx_dft, sp.sched_current, n_cells, sp)) {
                 SRV_ERR("stream: failed to back slot %d\n", sp.sched_current);
                 abort_all_slots("stream: failed to back slot " + std::to_string(sp.sched_current));
                 return;
@@ -4604,42 +4615,22 @@ private:
                         // Stream mode: pre-allocate enough KV capacity for prompt + 4K generation headroom
                         if (sp.enabled && sp.sched_current >= 0 && sp.sched_current < (int32_t)sp.slot_memories.size()) {
                             const uint32_t n_prompt = slot.task->n_tokens();
-                            const uint32_t n_headroom = 4096;
-                            const uint32_t n_alloc_mult = LLAMA_STREAM_POOL_MIN_CELLS; // 8192
-
-                            // Round up (prompt + headroom) to next multiple of alloc_mult
-                            const uint32_t n_raw = n_prompt + n_headroom;
-                            const uint32_t n_required = ((n_raw + n_alloc_mult - 1) / n_alloc_mult) * n_alloc_mult;
+                            const uint32_t n_required = stream_pool_required_cells(n_prompt);
 
                             llama_memory_t slot_mem = sp.slot_memories[sp.sched_current];
                             if (slot_mem) {
-                                // PER-PROMPT BUFFER MANAGEMENT: on each new completion request
-                                // (#2+), relocate this slot's KV pool into a fresh full-size
-                                // buffer — one contiguous copy per device + re-point every
-                                // pointer (validated live on rocky2 2026-12-05) — then free
-                                // the old region. The init-time pool serves request #1.
-                                if (slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
-                                    sp.n_completions++;
-                                    SLT_INF(slot, "stream: completion request #%d\n", sp.n_completions);
+                                // Grow this prompt's capacity if the pool is too small: pools are
+                                // created from the first prompt's formula and only ever grow. Main
+                                // and MTP stay in lockstep; generation-time exhaustion grows the
+                                // same way via the context's decode path.
+                                bool ok = llama_memory_ensure_kv_capacity(slot.ctx_tgt, slot_mem, n_required);
 
-                                    if (sp.n_completions >= 2) {
-                                        SLT_WRN(slot, "stream: relocating KV for slot #%d\n", sp.sched_current);
-                                        const bool moved = llama_memory_kv_pure_move(slot.ctx_tgt, slot_mem);
-                                        SLT_INF(slot, "stream: KV pool relocated on completion #%d: %s\n",
-                                                sp.n_completions, moved ? "done" : "FAILED");
-
-                                        // The draft/MTP pool of this slot moves in lockstep — same
-                                        // full-size buffer and single-memcpy relocation as main.
-                                        if (!sp.slot_memories_dft.empty() &&
-                                            sp.sched_current < (int32_t)sp.slot_memories_dft.size()) {
-                                            const bool moved_dft = llama_memory_kv_pure_move(ctx_dft, sp.slot_memories_dft[sp.sched_current]);
-                                            SLT_INF(slot, "stream: MTP KV pool relocated on completion #%d: %s\n",
-                                                    sp.n_completions, moved_dft ? "done" : "FAILED");
-                                        }
-                                    }
+                                if (!sp.slot_memories_dft.empty() &&
+                                    sp.sched_current < (int32_t)sp.slot_memories_dft.size() &&
+                                    sp.slot_memories_dft[sp.sched_current]) {
+                                    ok = llama_memory_ensure_kv_capacity(ctx_dft, sp.slot_memories_dft[sp.sched_current], n_required) && ok;
                                 }
 
-                                bool ok = llama_memory_ensure_kv_capacity(slot.ctx_tgt, slot_mem, n_required);
                                 SLT_INF(slot, "stream: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
                                         n_required, n_prompt);
 
