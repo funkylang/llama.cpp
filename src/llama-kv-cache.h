@@ -225,18 +225,11 @@ public:
     // Get current allocated capacity in cells (tokens) - same as get_size() but more explicit for dynamic resizing
     uint32_t get_allocated_cells() const;
 
-    // fork stream: attempt growth if the cache is externally backed and needs more capacity
-    bool kv_grow_if_needed(uint32_t n_cells) override {
-        if (!uses_external_buffers()) {
-            return false;
-        }
-        if (n_cells <= get_allocated_cells()) {
-            return true;  // already large enough
-        }
-
-        // resize_kv() logs the actual grow on success.
-        return resize_kv(n_cells);
-    }
+    // fork stream: reconcile KV capacity in chunk units (the allocation multiple is
+    // one physical reallocation). Grow whenever needed; shrink when it frees at least
+    // TWO chunks — a 1-chunk saving would pay the same realloc to save too little.
+    // Uses resize_kv's exact math, so passing this gate always means a reallocation.
+    bool kv_grow_if_needed(uint32_t n_cells) override;
 
     // fork stream diagnostic: relocate all KV data into a FRESH same-size buffer and
     // re-point every tensor at identical offsets (no shape/stride change). Returns true if a

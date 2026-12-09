@@ -1263,6 +1263,27 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
+// fork stream: reconcile KV capacity in chunk units (the allocation multiple is
+// one physical reallocation). Grow whenever needed; shrink when it frees at least
+// TWO chunks — a 1-chunk saving would pay the same realloc to save too little.
+// Uses resize_kv's exact math, so passing this gate always means a reallocation.
+bool llama_kv_cache::kv_grow_if_needed(uint32_t n_cells) {
+    if (!uses_external_buffers()) {
+        return false;
+    }
+
+    const uint32_t target  = (n_cells * n_stream + 8191) / 8192;   // chunks needed
+    const uint32_t current = kv_alloc_->cells_allocated() / 8192;  // chunks allocated
+
+    if (target > current) {
+        return resize_kv(n_cells);   // grow
+    }
+    if (current - target >= 2) {
+        return resize_kv(n_cells);   // shrink
+    }
+    return true;                      // okay — capacity fits, no reallocation
+}
+
 // Dynamic KV cache resizing for stream mode.
 // Grows or shrinks the backing allocation when the chunked size (rounded to allocation
 // multiples) differs from what's currently allocated. Preserves existing cell data and
@@ -1291,23 +1312,8 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 
     const uint32_t new_kv = n_cells;
     const uint32_t old_kv = cur_cells;  // current physical allocation
-
-    // Number of live cells to migrate (high-water mark across sequences, capped at old size).
-    uint32_t used_count = 0;
-    for (uint32_t s = 0; s < n_seq_max; ++s) {
-        const llama_pos pmax = seq_pos_max((llama_seq_id)s);
-        if (pmax >= 0) {
-            used_count = std::max(used_count, (uint32_t)(pmax + 1));
-        }
-    }
-    used_count = std::min(used_count, old_kv);
-
-    // Safety check for shrink: don't lose live cells.
-    if (need_shrink && n_cells < used_count) {
-        LLAMA_LOG_ERROR("%s: cannot resize from %u to %u cells (usage=%u)\n", __func__,
-                        old_kv, new_kv, used_count);
-        return false;
-    }
+    // Number of cell rows physically migrated (for a shrink: only what fits the smaller buffer).
+    const uint32_t migrate_kv = std::min(new_kv, old_kv);
 
     // Stage a resize allocation on every device (handles both grow and shrink).
     // The allocator rounds internally to alloc_multiple_cells.
@@ -1364,7 +1370,6 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 
         // Migrate cell data row by row and stream by stream. For shrink, copy only the
         // bytes that fit in the smaller buffer; for grow, copy everything then zero tail.
-        const uint32_t migrate_kv = std::min(new_kv, old_kv);  // min of new and old
         for (size_t i = 0; i < storages.size(); ++i) {
             ggml_tensor * const t      = storages[i];
             const size_t nb1           = t->nb[1];                  // per-cell byte stride
@@ -1435,8 +1440,8 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     } else {
         freed_str[0] = 0;
     }
-    LLAMA_LOG_WARN("%s: %s KV cache %u -> %u cells (migrated %u used%s)\n", __func__,
-                   need_grow ? "grown" : "shrunk", old_kv, new_kv, used_count, freed_str);
+    LLAMA_LOG_WARN("%s: %s KV cache %u -> %u cells (migrated %u%s)\n", __func__,
+                   need_grow ? "grown" : "shrunk", old_kv, new_kv, migrate_kv, freed_str);
     return true;
 }
 

@@ -5307,9 +5307,9 @@ bool llama_memory_ensure_kv_capacity(llama_context * ctx, llama_memory_t mem, ui
     // Delegate to kv_grow_if_needed which handles the allocation logic for external allocators.
     const bool ok = mem_i->kv_grow_if_needed(n_cells);
 
-    // a reallocation relocates every KV tensor and frees the old buffer; any cached graphs
-    // still hold views of the old addresses, so drop them before anything is decoded again.
-    if (ok && mem_i->get_kv_allocated_cells() > cells_before) {
+    // A reallocation (grow or shrink) relocates every KV tensor and frees the old
+    // buffer; cached graphs still hold views of the old addresses, so drop them.
+    if (ok && mem_i->get_kv_allocated_cells() != cells_before) {
         ctx->invalidate_graph_caches();
     }
 

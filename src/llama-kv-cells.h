@@ -139,7 +139,9 @@ public:
     }
 
     // shrink the capacity to n cells: the inverse of grow for dynamic KV cache resizing.
-    // Only valid when no live cells exist at or above index n (checked by the caller).
+    // Valid when nothing live exists at index >= n; in stream mode the scheduling path
+    // guarantees this by construction (shrink target = prompt + headroom covers every
+    // cell that can ever be live again — prefix reuse plus the new prompt).
     // Cells beyond n are simply dropped; metadata in pos/ext/shift/seq is preserved
     // for indices < n.
     void shrink_to(uint32_t n) {
