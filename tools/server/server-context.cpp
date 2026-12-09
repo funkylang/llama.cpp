@@ -533,15 +533,17 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        // stream mode addresses seq 0 of this slot's active pool (kv_seq_of); raw slot ids
+        // must never reach the KV/SSM layer there or the checkpoint captures the wrong seq
+        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, kv_seq_of(id, ctx_tgt), LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, kv_seq_of(id, ctx_dft), LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        const bool se_on = ::getenv("LLAMA_STATE_EXTRACT_TRACE") != nullptr;
+        const bool se_on = env_flag_on("LLAMA_STATE_EXTRACT_TRACE");
 
         int64_t se_t0 = se_on ? ggml_time_us() : 0;
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
@@ -551,11 +553,11 @@ struct server_slot {
         }
 
         se_t0 = se_on ? ggml_time_us() : 0;
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, kv_seq_of(id, ctx_tgt), LLAMA_STATE_SEQ_FLAGS_NONE);
         const int64_t se_get_tgt_ms = se_on ? (ggml_time_us() - se_t0) / 1000 : 0;
 
         se_t0 = se_on ? ggml_time_us() : 0;
-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, kv_seq_of(id, ctx_dft), LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         const int64_t se_get_dft_ms = se_on ? (ggml_time_us() - se_t0) / 1000 : 0;
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
@@ -564,6 +566,13 @@ struct server_slot {
         }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+        // Instrumentation: stream evicted into the prompt cache — seq must be this slot's
+        // KV seq (0 in stream mode) and the byte counts non-zero (KV + SSM/SWA captured).
+        if (pc_instr_enabled()) {
+            SLT_INF(*this, "PCACHE_EVICT seq=%d slot=%d tokens=%zu kv_bytes=%zu draft_bytes=%zu\n",
+                    kv_seq_of(id, ctx_tgt), id, prompt.tokens.size(), cur_size_tgt, cur_size_dft);
+        }
 
         if (se_on) {
             SLT_INF(*this, "[STATE-EXTRACT] prompt_save tok=%zu main=%.1fMB alloc=%lldms get_main=%lldms get_dft=%lldms total=%lldms\n",
@@ -3561,8 +3570,7 @@ private:
                     // The source row is untouched: reading its shared_ptr state changes nothing.
                     if (plan.share_ckpt && !task.is_parent() && !task.tokens.has_mtmd
                             && task.params.n_cache_reuse == 0) {
-                        const char * env_share = std::getenv("LLAMA_SERVER_PREFIX_SHARE");
-                        const bool share_enabled = env_share != nullptr && env_share[0] != '\0' && env_share[0] != '0';
+                        const bool share_enabled = prefix_share_enabled();
 
                         if (share_enabled) {
                             const auto & ck = *plan.share_ckpt;
@@ -3570,7 +3578,7 @@ private:
                             bool ok = true;
                             if (!ck.data_tgt.empty()) {
                                 const size_t n = llama_state_seq_set_data_ext(slot->ctx_tgt,
-                                        ck.data_tgt.data(), ck.data_tgt.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                        ck.data_tgt.data(), ck.data_tgt.size(), kv_seq_of(slot->id, slot->ctx_tgt), LLAMA_STATE_SEQ_FLAGS_NONE);
                                 ok = (n == ck.data_tgt.size());
                                 if (!ok) {
                                     SLT_ERR(*slot, "failed to restore shared prefix state with size %zu\n", ck.data_tgt.size());
@@ -3578,14 +3586,14 @@ private:
                             }
                             if (ok && slot->ctx_dft != nullptr && !ck.data_dft.empty()) {
                                 const size_t n = llama_state_seq_set_data_ext(slot->ctx_dft,
-                                        ck.data_dft.data(), ck.data_dft.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                        ck.data_dft.data(), ck.data_dft.size(), kv_seq_of(slot->id, slot->ctx_dft), LLAMA_STATE_SEQ_FLAGS_NONE);
                                 ok = (n == ck.data_dft.size());
                                 if (!ok) {
                                     SLT_WRN(*slot, "failed to restore shared draft prefix state with size %zu\n", ck.data_dft.size());
                                 }
                             }
                             if (ok && spec.get() != nullptr && !ck.data_spec.empty()) {
-                                common_speculative_set_state(spec.get(), slot->id, ck.data_spec);
+                                common_speculative_set_state(spec.get(), kv_seq_of(slot->id, slot->ctx_dft), ck.data_spec);
                             }
 
                             if (ok) {
@@ -4825,8 +4833,7 @@ private:
                         // to save their state. This catches the case where both tasks were planned
                         // simultaneously before either had saved any checkpoints.
                         {
-                            const char * env_share = std::getenv("LLAMA_SERVER_PREFIX_SHARE");
-                            const bool share_enabled = env_share != nullptr && env_share[0] != '\0' && env_share[0] != '0';
+                            const bool share_enabled = prefix_share_enabled();
 
                             if (share_enabled &&
                                 !slot.task->is_parent() &&

@@ -702,12 +702,20 @@ struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
 };
 
-// Instrumentation: LLAMA_PROMPT_CACHE_INSTRUMENT (any non-empty value enables)
+// Boolean env-flag rule (shared): a flag is enabled only when the variable is set to a
+// non-empty value not starting with '0' — "1"/"true"/"yes" enable; unset, empty, or "0" disable.
+// All off-by-default boolean server flags route through env_flag_on() for a single source of truth.
+bool env_flag_on(const char * name);
+
+// Instrumentation: LLAMA_PROMPT_CACHE_INSTRUMENT (see env_flag_on for the enabling rule)
 bool pc_instr_enabled();
 
 // Prompt-processing progress log ("prompt processing, N/M tokens, ..."):
 // disabled by default (noisy for large prompts); LLAMA_SERVER_PROMPT_PROGRESS=<v> enables it.
 bool pp_progress_enabled();
+
+// Cross-slot prefix sharing via a live row's shared checkpoint; LLAMA_SERVER_PREFIX_SHARE=<v> enables it.
+bool prefix_share_enabled();
 
 // used exclusively by router mode
 struct server_task_result_router : server_task_result {

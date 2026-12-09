@@ -14,19 +14,23 @@
 #include <iomanip>
 #include <sstream>
 
+bool env_flag_on(const char * name) {
+    const char * v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
 bool pc_instr_enabled() {
-    static const bool enabled = [] {
-        const char * v = getenv("LLAMA_PROMPT_CACHE_INSTRUMENT");
-        return v && v[0];
-    }();
+    static const bool enabled = env_flag_on("LLAMA_PROMPT_CACHE_INSTRUMENT");
     return enabled;
 }
 
 bool pp_progress_enabled() {
-    static const bool enabled = [] {
-        const char * v = getenv("LLAMA_SERVER_PROMPT_PROGRESS");
-        return v && v[0];
-    }();
+    static const bool enabled = env_flag_on("LLAMA_SERVER_PROMPT_PROGRESS");
+    return enabled;
+}
+
+bool prefix_share_enabled() {
+    static const bool enabled = env_flag_on("LLAMA_SERVER_PREFIX_SHARE");
     return enabled;
 }
 

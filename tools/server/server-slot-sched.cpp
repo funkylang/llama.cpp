@@ -213,11 +213,13 @@ bool server_prompt_cache::restore_entry(server_prompt & prompt, server_prompt_ca
         return true; // nothing to restore
     }
 
-    // Instrumentation: log hit
+    // Instrumentation: stream restored from the prompt cache — seq must be this slot's KV
+    // seq (0 in stream mode) and the byte counts non-zero (KV + SSM/SWA actually applied).
     if (pc_instr_enabled()) {
-        SRV_INF("PCACHE_HIT addr=%p tok=%zu matched=%d type=%s slot=%d\n",
-                (const void*)&extracted, (size_t)extracted.prompt.n_tokens(), matched_len,
-                is_move ? "move" : "copy", id_slot);
+        SRV_INF("PCACHE_RESTORE seq=%d tok=%zu matched=%d type=%s main_bytes=%zu draft_bytes=%zu\n",
+                id_slot, (size_t)extracted.prompt.n_tokens(), matched_len,
+                is_move ? "move" : "copy",
+                extracted.data.main.size(), extracted.data.drft.size());
     }
 
     auto restore_data = [&](common_state_data & data, llama_context * ctx, bool fatal) -> bool {
@@ -732,7 +734,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             plan.update_cache = true;
             plan.entry_index = (int) cache_best.entry_idx;
             plan.is_move     = cache_best.is_all; // ALL: consume the entry, PART: keep it for the owner
-            plan.matched_len = (int) cache_best.lcp; // for PCACHE_HIT logging
+            plan.matched_len = (int) cache_best.lcp; // for PCACHE_RESTORE logging
             plan.share_ckpt = nullptr; // the restored entry already carries its own state
             plan.share_from = -1;
         }
