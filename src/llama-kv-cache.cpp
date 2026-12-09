@@ -1279,6 +1279,10 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     const bool need_grow = (target_cells + 8191) / 8192 * 8192 > cur_cells;
     const bool need_shrink = (target_cells + 8191) / 8192 * 8192 < cur_cells;
 
+    LLAMA_LOG_WARN("%s: desired: %u, current: %u, %s\n", __func__,
+                   n_cells, cur_cells,
+                   need_grow ? "grow" : (need_shrink ? "shrink" : "okay"));
+
     if (!need_grow && !need_shrink) {
         // Chunked sizes match - no physical reallocation needed.
         allocated_cells_ = n_cells;
