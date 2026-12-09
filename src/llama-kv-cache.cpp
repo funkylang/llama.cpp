@@ -1428,12 +1428,15 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         }
     }
 
-    const size_t saved_gb = need_shrink
-        ? (double)(old_kv - new_kv) * bytes_per_cell_ / (1024.0*1024.0*1024.0)
-        : 0.0;
+    char freed_str[64];
+    if (need_shrink) {
+        const double saved_gb = (double)(old_kv - new_kv) * bytes_per_cell_ / (1024.0*1024.0*1024.0);
+        snprintf(freed_str, sizeof(freed_str), ", freed %.2f GB", saved_gb);
+    } else {
+        freed_str[0] = 0;
+    }
     LLAMA_LOG_WARN("%s: %s KV cache %u -> %u cells (migrated %u used%s)\n", __func__,
-                   need_grow ? "grown" : "shrunk", old_kv, new_kv, used_count,
-                   need_shrink ? ", freed " : "");
+                   need_grow ? "grown" : "shrunk", old_kv, new_kv, used_count, freed_str);
     return true;
 }
 
