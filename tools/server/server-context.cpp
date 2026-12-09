@@ -1026,6 +1026,72 @@ struct server_slot {
     }
 };
 
+// Eviction tier evaluation for stream management (concepts/new-scheduler-design.txt)
+// Returns priority score: lower = should be evicted first
+static int server_eviction_tier(const server_slot & slot, int32_t rr_next_index, int32_t n_slots) {
+    // Tier 1: Never evict streams currently generating tokens (has_live_work)
+    const bool has_live_work = (slot.state == SLOT_STATE_STARTED ||
+                                slot.state == SLOT_STATE_PROCESSING_PROMPT) ||
+                               (slot.state == SLOT_STATE_GENERATING && slot.has_next_token);
+
+    if (has_live_work) {
+        return 100; // Highest priority to keep - never evict
+    }
+
+    // Tier 2: Prefer non-active streams over active streams
+    // "Active" here means has a task assigned (even if not currently generating)
+    const bool is_active = (slot.state != SLOT_STATE_IDLE);
+
+    if (!is_active) {
+        return 10; // Lower priority - evict first
+    }
+
+    // Tier 3 tie-breakers for active streams:
+
+    // 3a. Evict stream without ID first (preserve IDs for matching)
+    const bool has_id = !slot.prompt.cache_key.empty();
+    if (!has_id) {
+        return 20; // Lower priority - evict before those with IDs
+    }
+
+    // 3b. Evict stream NOT next in round-robin order (preserve rotation fairness)
+    // Calculate current position relative to rr_next
+    const int32_t index = slot.id % n_slots;
+    const bool is_next_in_rr = (index == rr_next_index);
+
+    if (!is_next_in_rr) {
+        return 30; // Lower priority - not next in round-robin
+    }
+
+    // Highest priority among evictable: has ID and is next in round-robin
+    return 40;
+}
+
+// Find the best eviction candidate using tiered policy
+static int server_find_eviction_candidate(const std::vector<server_slot> & slots,
+                                          int32_t rr_next_index) {
+    if (slots.empty()) {
+        return -1;
+    }
+
+    const int32_t n_slots = static_cast<int32_t>(slots.size());
+    int best_idx = -1;
+    int best_tier = 101; // Start higher than any valid tier
+
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const auto & slot = slots[i];
+
+        const int tier = server_eviction_tier(slot, rr_next_index, n_slots);
+
+        if (tier < best_tier) {
+            best_tier = tier;
+            best_idx = static_cast<int>(i);
+        }
+    }
+
+    return best_idx;
+}
+
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
 static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
@@ -3351,9 +3417,39 @@ private:
                         const float ratio = params_base.keep_free_ratio;
 
                         if (!server_check_vram_available(ratio, bytes_needed)) {
-                            SRV_WRN("stream: VRAM pre-check failed for task %d, triggering eviction...\n", id_task);
-                            // TODO: Implement eviction cascade with tiered policy
-                            // For now, log and continue - eviction logic comes in next phase
+                            SRV_WRN("stream: VRAM pre-check failed for task %d, attempting eviction...\n", id_task);
+
+                            // Find and evict candidates using tiered policy
+                            int attempts = 0;
+                            const int max_attempts = static_cast<int>(slots.size());
+
+                            while (!server_check_vram_available(ratio, bytes_needed) && attempts < max_attempts) {
+                                // Find best eviction candidate
+                                const int eviction_idx = server_find_eviction_candidate(slots, sp.rr_next);
+
+                                if (eviction_idx < 0 || eviction_idx >= static_cast<int>(slots.size())) {
+                                    SRV_WRN("stream: no more eviction candidates for task %d\n", id_task);
+                                    break;
+                                }
+
+                                const auto & victim = slots[eviction_idx];
+                                SRV_INF("stream: evicting slot %d (tier=%d) for task %d\n",
+                                       eviction_idx,
+                                       server_eviction_tier(victim, sp.rr_next, static_cast<int32_t>(slots.size())),
+                                       id_task);
+
+                                // Release the victim slot's resources
+                                slots[eviction_idx].release();
+
+                                ++attempts;
+                            }
+
+                            if (!server_check_vram_available(ratio, bytes_needed)) {
+                                SRV_ERR("stream: still insufficient VRAM for task %d after evictions\n", id_task);
+                                // TODO: Handle allocation failure - reject or defer task?
+                            } else {
+                                SRV_INF("stream: eviction succeeded, sufficient VRAM now available\n");
+                            }
                         }
                     }
                     //
