@@ -125,13 +125,27 @@ public:
     // tensor copy). Copies n_bytes from (src_buf, src_base) to (dst_buf, dst_base).
     bool copy_range(ggml_backend_buffer_t dst_buf, void * dst_base,
                     ggml_backend_buffer_t src_buf, const void * src_base, uint64_t n_bytes);
-    // Zero n_bytes at addr within the given buffer (CPU memset / GPU tensor set).
+    // Zero n_bytes at addr within the given buffer. CPU: memset; GPU: chunked D2D copies
+    // from a device-resident zero bank (VRAM bandwidth, no host staging).
     bool clear_range(ggml_backend_buffer_t buf, void * addr, uint64_t n_bytes);
+    // Device-resident zero source for on-device clearing. Lazily allocates and fills the
+    // bank on first use (GPU backends only). Exposed for parallel_copy() so async clear
+    // ops can enqueue D2D copies from it without touching host memory in the batch path.
+    bool     ensure_zero_bank();
+    void *   zero_bank_base() const { return zero_base_; }
+    size_t   zero_bank_bytes() const { return zero_bytes_; }
+    ggml_backend_buffer_t zero_bank_buffer() const { return zero_buf_; }
 
 private:
     ggml_backend_buffer_t staged_buf_ = nullptr;  // pending larger buffer
     void *                staged_base_ = nullptr;
     uint32_t              staged_cells_ = 0;
+
+    // Device-resident zero bank (GPU only, lazy): one-time H2D fill at first use, then
+    // pure D2D source for all subsequent clears. Never needed on the CPU backend.
+    ggml_backend_buffer_t zero_buf_ = nullptr;
+    void *                zero_base_ = nullptr;
+    uint64_t              zero_bytes_ = 0;
 
     // old region kept alive by grow_staged_commit_retain() (canary testing), or null
     ggml_backend_buffer_t retained_buf_   = nullptr;

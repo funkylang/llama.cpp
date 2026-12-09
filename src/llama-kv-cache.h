@@ -245,9 +245,6 @@ public:
         return uses_external_buffers() ? get_allocated_cells() : 0;
     }
 
-    // Get bytes used per cell (sum of K+V for this cache, all layers included)
-    size_t get_bytes_per_cell() const;
-
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
@@ -361,9 +358,8 @@ private:
     // external allocator for stream mode (owns the KV buffers, we don't)
     class llama_stream_pool_allocator * kv_alloc_ = nullptr;
 
-    // Dynamic resizing support: track current allocated capacity and bytes per cell
+    // Dynamic resizing support: track current allocated capacity
     uint32_t allocated_cells_ = 0;  // current allocation in cells
-    size_t   bytes_per_cell_  = 0;  // calculated once after buffer allocation
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

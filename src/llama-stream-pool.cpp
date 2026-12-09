@@ -1,6 +1,7 @@
 #include "llama-stream-pool.h"
 #include "llama-impl.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -50,6 +51,10 @@ uint64_t round_up(uint64_t v, uint64_t multiple) {
     return (v + multiple - 1) / multiple * multiple;
 }
 
+// Device-resident zero bank size. Chunks of this size keep every D2D clear transfer
+// in the bandwidth-saturated regime while bounding the lazy per-device VRAM overhead.
+static constexpr uint64_t ZERO_BANK_BYTES = 64u * 1024u * 1024u;
+
 } // namespace
 
 llama_stream_pool_buffer::llama_stream_pool_buffer(
@@ -69,7 +74,35 @@ llama_stream_pool_buffer::~llama_stream_pool_buffer() {
         ggml_backend_buffer_free(buffer_);
         buffer_ = nullptr;
     }
+    if (zero_buf_) {
+        ggml_backend_buffer_free(zero_buf_);
+        zero_buf_  = nullptr;
+        zero_base_ = nullptr;
+        zero_bytes_ = 0;
+    }
     base_ = nullptr;
+}
+
+bool llama_stream_pool_buffer::ensure_zero_bank() {
+    if (zero_buf_) {
+        return true;
+    }
+    zero_buf_ = ggml_backend_buft_alloc_buffer(buft_, ZERO_BANK_BYTES);
+    if (!zero_buf_) {
+        LLAMA_LOG_ERROR("stream-pool-kv: failed to allocate %llu bytes zero bank on %s\n",
+                        (unsigned long long)ZERO_BANK_BYTES, ggml_backend_buft_name(buft_));
+        return false;
+    }
+    zero_base_  = ggml_backend_buffer_get_base(zero_buf_);
+    zero_bytes_ = ZERO_BANK_BYTES;
+
+    // One-time H2D fill: this is the ONLY host-to-device transfer the clear path ever
+    // performs (amortized over every future clear on this device).
+    temp_ctx ctx;
+    ggml_tensor * t = wrap_region(ctx.c, zero_buf_, zero_base_, ZERO_BANK_BYTES);
+    std::vector<float> zeros(ZERO_BANK_BYTES / 4, 0.0f);
+    ggml_backend_tensor_set(t, zeros.data(), 0, ZERO_BANK_BYTES);
+    return true;
 }
 
 bool llama_stream_pool_buffer::alloc(uint32_t cells) {
@@ -262,7 +295,8 @@ bool llama_stream_pool_buffer::copy_range(
     return true;
 }
 
-// Zero n_bytes at addr within buf. CPU: memset. GPU: wrap region as temp tensor + fill 0.
+// Zero n_bytes at addr within buf. CPU: memset. GPU: chunked D2D copies from the
+// device-resident zero bank — pure VRAM bandwidth, no host staging in the hot path.
 bool llama_stream_pool_buffer::clear_range(ggml_backend_buffer_t buf, void * addr, uint64_t n_bytes) {
     if (n_bytes == 0) {
         return true;
@@ -274,10 +308,22 @@ bool llama_stream_pool_buffer::clear_range(ggml_backend_buffer_t buf, void * add
         return true;
     }
 
+    if (!ensure_zero_bank()) {
+        return false;
+    }
+
     temp_ctx ctx;
-    ggml_tensor * t = wrap_region(ctx.c, buf, addr, n_bytes);
-    std::vector<float> zeros(n_bytes / 4, 0.0f);
-    ggml_backend_tensor_set(t, zeros.data(), 0, n_bytes);
+    char * dst = static_cast<char *>(addr);
+    const char * const src = static_cast<const char *>(zero_base_);
+    uint64_t remaining = n_bytes;
+    while (remaining > 0) {
+        const uint64_t chunk = std::min(remaining, zero_bytes_);
+        ggml_tensor * dst_t = wrap_region(ctx.c, buf, dst, chunk);
+        ggml_tensor * src_t = wrap_region(ctx.c, zero_buf_, const_cast<char *>(src), chunk);
+        ggml_backend_tensor_copy(src_t, dst_t);
+        dst       += chunk;
+        remaining -= chunk;
+    }
     return true;
 }
 
@@ -352,9 +398,6 @@ bool llama_stream_pool_buffer::grow_staged_commit() {
     }
     void * const old_base = base_;
     const uint64_t old_bytes = bytes_allocated();
-    const uint64_t new_bytes = size_t(staged_cells_) * config_.bytes_per_cell;
-    LLAMA_LOG_WARN("[KV-MOVE] device=%s: %p -> %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), old_base, staged_base_, (unsigned long long)new_bytes);
     LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
                    ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
     ggml_backend_buffer_free(buffer_);
@@ -631,7 +674,7 @@ bool llama_stream_pool_allocator::parallel_copy(
         return true;
     }
 
-    // Validate EVERY op before submitting anything: a false return must mean
+    // Phase 0 — validate EVERY op before submitting anything: a false return must mean
     // "nothing was enqueued", so the caller can safely roll back tensor placement.
     // A staged replacement must be pending on each op's device — otherwise dst would alias src.
     for (const auto & op : copy_ops) {
@@ -644,7 +687,34 @@ bool llama_stream_pool_allocator::parallel_copy(
         }
     }
 
+    for (const auto & op : clear_ops) {
+        auto it = devices_.find(op.buft);
+        if (it == devices_.end() || !it->second.buffer || !op.n_bytes ||
+            !it->second.buffer->has_staged()) {
+            LLAMA_LOG_ERROR( "stream-pool-kv: parallel_copy: invalid clear op on %s\n",
+                   ggml_backend_buft_name(op.buft));
+            return false;
+        }
+        // GPU clears read from the device-resident zero bank — guarantee it exists before
+        // any async work is enqueued (allocation failure must not leave ops in flight).
+        if (!is_cpu_buft(op.buft) && it->second.config.backend && !it->second.buffer->ensure_zero_bank()) {
+            LLAMA_LOG_ERROR( "stream-pool-kv: parallel_copy: zero bank alloc failed on %s\n",
+                   ggml_backend_buft_name(op.buft));
+            return false;
+        }
+    }
+
     temp_ctx ctx;
+
+    // [KV-COPY]: migration batch begins here (all validation passed, nothing moved yet).
+    // Timestamp deltas from this marker to the first [KV-FREE] measure the full migration.
+    {
+        uint64_t n_bytes = 0;
+        for (const auto & op : copy_ops) { n_bytes += op.n_bytes; }
+        for (const auto & op : clear_ops) { n_bytes += op.n_bytes; }
+        LLAMA_LOG_WARN("[KV-COPY] %zu copy + %zu clear ops, %llu bytes\n",
+                       copy_ops.size(), clear_ops.size(), (unsigned long long)n_bytes);
+    }
 
     // Phase 1 — submit everything, no syncs. Each GPU backend runs on its own stream, so all
     // devices migrate concurrently; the calls only queue work and return. Copy ops and clear
@@ -661,19 +731,25 @@ bool llama_stream_pool_allocator::parallel_copy(
 
     for (const auto & op : clear_ops) {
         auto it = devices_.find(op.buft);
-        if (it == devices_.end() || !it->second.buffer || !op.n_bytes ||
-            !it->second.buffer->has_staged()) {
-            LLAMA_LOG_ERROR( "stream-pool-kv: parallel_copy: invalid clear op on %s\n",
-                   ggml_backend_buft_name(op.buft));
-            return false;
-        }
-
         ggml_backend_buffer_t buf_new = it->second.buffer->staged_buffer();
+
         if (!is_cpu_buft(op.buft) && it->second.config.backend) {
-            // GPU: async zero-fill on the backend's own stream — no synchronization here.
-            ggml_tensor * t = wrap_region(ctx.c, buf_new, op.base, op.n_bytes);
-            std::vector<float> zeros(op.n_bytes / 4, 0.0f);
-            ggml_backend_tensor_set(t, zeros.data(), 0, op.n_bytes);
+            // GPU: chunked D2D copies from the device zero bank, enqueued async on the
+            // backend's own stream — no host staging, no synchronization here.
+            auto & zbuf = it->second.buffer;
+            char * dst = static_cast<char *>(op.base);
+            const char * const src = static_cast<const char *>(zbuf->zero_bank_base());
+            uint64_t remaining = op.n_bytes;
+            while (remaining > 0) {
+                const uint64_t chunk = std::min(remaining, (uint64_t)zbuf->zero_bank_bytes());
+                ggml_tensor * dst_t = wrap_region(ctx.c, buf_new, dst, chunk);
+                ggml_tensor * src_t = wrap_region(ctx.c, zbuf->zero_bank_buffer(), const_cast<char *>(src), chunk);
+                ggml_backend_tensor_copy_async(it->second.config.backend,
+                                               it->second.config.backend,
+                                               src_t, dst_t);
+                dst       += chunk;
+                remaining -= chunk;
+            }
             enqueue_async(it->second.config.backend);
         } else {
             // CPU or unconfigured backend: synchronous zero-fill for this op.

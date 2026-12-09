@@ -301,7 +301,7 @@ llama_kv_cache::llama_kv_cache(
     // Initialize dynamic resizing tracking after buffers are allocated
     if (!no_alloc) {
         allocated_cells_ = kv_size;  // use constructor's kv_size as initial allocation
-        bytes_per_cell_ = total_size() / kv_size;
+
     }
 
     {
@@ -1288,6 +1288,13 @@ bool llama_kv_cache::kv_grow_if_needed(uint32_t n_cells) {
 // Grows or shrinks the backing allocation when the chunked size (rounded to allocation
 // multiples) differs from what's currently allocated. Preserves existing cell data and
 // regenerates tensor shapes (graphs rebuild against the new dims).
+//
+// Migration runs device-side and in parallel: pass 1 reshapes and re-places every KV
+// tensor of every device into its staged replacement buffer (pure pointer work) while
+// collecting byte operations; pass 2 executes them all through parallel_copy() — async
+// D2D on each backend's own stream, one final synchronize per backend. Data traffic is
+// pure VRAM bandwidth: copies move live cells old->new, clear ops zero only the tail
+// cells a grow adds (a shrink's copies cover the entire smaller region).
 bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     if (!kv_alloc_ || !ctxs_bufs.use_external_buffers) {
         LLAMA_LOG_ERROR("%s: resize_kv() only supported for externally-allocated (stream) KV\n", __func__);
@@ -1323,7 +1330,12 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         return false;
     }
 
+    // ---- Pass 1: reshape, re-place and update every tensor of every device (CPU work),
+    //      collecting the data-movement ops for pass 2. No bytes move yet, so all devices
+    //      can be prepared before any stream traffic starts.
     bool all_ok = true;
+    std::vector<llama_stream_pool_copy_op> copy_ops;
+    std::vector<llama_stream_pool_clear_op> clear_ops;
 
     for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
         // Skip this device if no stage is pending there (size unchanged)
@@ -1368,33 +1380,34 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             }
         }
 
-        // Migrate cell data row by row and stream by stream. For shrink, copy only the
-        // bytes that fit in the smaller buffer; for grow, copy everything then zero tail.
+        // ---- Collect data-movement ops for this device.
+        // Copies: every live cell row (old->new), one op per stream — D2D at VRAM speed.
+        // Clears: only the tail cells that a grow adds; a shrink's copies fully cover the
+        // smaller region, so zeroing is skipped entirely there.
         for (size_t i = 0; i < storages.size(); ++i) {
-            ggml_tensor * const t      = storages[i];
-            const size_t nb1           = t->nb[1];                  // per-cell byte stride
-            const size_t nb2_new       = (size_t)new_kv * nb1;      // new stream stride
-            const size_t nb2_old       = (size_t)old_kv * nb1;      // old stream stride
+            ggml_tensor * const t   = storages[i];
+            const size_t nb1        = t->nb[1];                  // per-cell byte stride
+            const size_t nb2_new    = (size_t)new_kv * nb1;      // new stream stride
+            const size_t nb2_old    = (size_t)old_kv * nb1;      // old stream stride
 
-            // Zero the entire new region first (handles shrink: clears stale cells; grow: tail).
-            const size_t bytes_new = nb2_new * n_stream;
-            if (!kv_alloc_->clear_range(buft, t->data, bytes_new)) {
-                LLAMA_LOG_ERROR("%s: resize_kv() clear failed for a KV row\n", __func__);
-                all_ok = false;
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                copy_ops.push_back({
+                    buft,
+                    static_cast<char *>(t->data)   + s * nb2_new,  // dst: new region
+                    old_data_ptrs[i] + s * nb2_old,                // src: old region
+                    (uint64_t)migrate_kv * nb1
+                });
             }
 
-            // Copy only the overlapping region (min of new/old capacity).
-            const size_t bytes_migrate_per_strm = (size_t)migrate_kv * nb1;
-            if (bytes_migrate_per_strm > 0) {
-                char * const dst_base = static_cast<char *>(t->data);
-                const char * const src_base = old_data_ptrs[i];
+            if (need_grow && new_kv > old_kv) {
+                // Tail cells beyond the migrated range stay unwritten — zero them.
+                // One clear op per stream: each stream's tail starts where its copy ended.
                 for (uint32_t s = 0; s < n_stream; ++s) {
-                    char * dst_s   = dst_base + s * nb2_new;
-                    const char * src_s = src_base + s * nb2_old;
-                    if (!kv_alloc_->copy_range(buft, dst_s, src_s, bytes_migrate_per_strm)) {
-                        LLAMA_LOG_ERROR("%s: resize_kv() copy failed for a KV row (stream %u)\n", __func__, s);
-                        all_ok = false;
-                    }
+                    clear_ops.push_back({
+                        buft,
+                        static_cast<char *>(t->data) + s * nb2_new + (size_t)old_kv * nb1,
+                        (uint64_t)(new_kv - old_kv) * nb1
+                    });
                 }
             }
         }
@@ -1411,6 +1424,14 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     }
 
     if (!all_ok) {
+        kv_alloc_->stage_abort();
+        return false;
+    }
+
+    // ---- Pass 2: execute every op. All devices run concurrently on their own backend
+    //      streams; each backend is synchronized exactly once inside parallel_copy().
+    if (!kv_alloc_->parallel_copy(copy_ops, clear_ops)) {
+        LLAMA_LOG_ERROR("%s: resize_kv() failed to migrate KV data\n", __func__);
         kv_alloc_->stage_abort();
         return false;
     }
@@ -1435,8 +1456,7 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 
     char freed_str[64];
     if (need_shrink) {
-        const double saved_gb = (double)(old_kv - new_kv) * bytes_per_cell_ / (1024.0*1024.0*1024.0);
-        snprintf(freed_str, sizeof(freed_str), ", freed %.2f GB", saved_gb);
+        snprintf(freed_str, sizeof(freed_str), ", freed %u", old_kv - new_kv);
     } else {
         freed_str[0] = 0;
     }
@@ -1630,11 +1650,6 @@ bool llama_kv_cache::pure_move_kv() {
 
 uint32_t llama_kv_cache::get_allocated_cells() const {
     return allocated_cells_;
-}
-
-size_t llama_kv_cache::get_bytes_per_cell() const {
-    // Return cached value if available, otherwise calculate on the fly
-    return bytes_per_cell_;
 }
 
 uint32_t llama_kv_cache::get_n_seq_max() const {
