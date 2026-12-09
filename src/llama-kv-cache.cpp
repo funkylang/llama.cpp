@@ -1460,15 +1460,6 @@ bool llama_kv_cache::pure_move_kv() {
         return false;
     }
 
-    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
-        if (kv_alloc_->buffer_new(buft)) {
-            LLAMA_LOG_WARN("[KV-MALLOC] device=%s: %p (%llu bytes)\n",
-                            ggml_backend_buft_name(buft),
-                            kv_alloc_->base_new(buft),
-                            (unsigned long long)kv_alloc_->bytes_allocated(buft));
-        }
-    }
-
     bool all_ok = true;
 
     // Placement records per device, kept for the whole move so a failure at any point lets us
@@ -1614,32 +1605,14 @@ bool llama_kv_cache::pure_move_kv() {
                     ops.size(), (unsigned long long)total_bytes, (long long)move_ms,
                     total_bytes ? double(total_bytes) / 1e9 / (double(move_ms) / 1e3) : 0.0);
 
-    // Commit keeping the OLD regions briefly alive so the move can be logged, then free
-    // them: every tensor data pointer already points into the new buffers.
+    // Commit keeping the OLD regions briefly alive; the pool layer logs the move. The
+    // release below frees them (logged by the pool layer as well).
     if (!kv_alloc_->stage_commit_retain()) {
         LLAMA_LOG_ERROR("%s: kv_pure_move() failed to commit staged move\n", __func__);
         kv_alloc_->stage_abort();
         return false;
     }
 
-    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
-        if (kv_alloc_->retained_base(buft)) {
-            LLAMA_LOG_WARN("[KV-MOVE] device=%s: %p -> %p (%llu bytes)\n",
-                            ggml_backend_buft_name(buft),
-                            kv_alloc_->retained_base(buft),
-                            kv_alloc_->base_new(buft),
-                            (unsigned long long)kv_alloc_->retained_bytes(buft));
-        }
-    }
-
-    for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
-        if (kv_alloc_->retained_base(buft)) {
-            LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                            ggml_backend_buft_name(buft),
-                            kv_alloc_->retained_base(buft),
-                            (unsigned long long)kv_alloc_->retained_bytes(buft));
-        }
-    }
     kv_alloc_->release_retained_regions();
 
     // Note: allocated_cells_ and v_cells[] are untouched - the new region holds exactly the same
