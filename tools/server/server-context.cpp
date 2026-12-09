@@ -188,7 +188,7 @@ static common_speculative_output_limits server_output_limits(const common_params
 
 // Check if an allocation of the specified size will fit in available VRAM
 // considering the keep_free_ratio reserve. Logs the decision for observability.
-bool server_check_vram_available(float keep_free_ratio, size_t bytes_needed) {
+static bool server_check_vram_available(float keep_free_ratio, size_t bytes_needed) {
     if (bytes_needed == 0) {
         return true; // nothing to allocate
     }
@@ -199,9 +199,8 @@ bool server_check_vram_available(float keep_free_ratio, size_t bytes_needed) {
     size_t total_available_with_reserve = 0;
     int n_devices_checked = 0;
 
-    for (int i = 0;; ++i) {
-        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (!dev) break;
+    for (int i = 0; i < ggml_backend_dev_count(); ++i) {
+        const auto & dev = ggml_backend_dev_get(i);
 
         const auto t = ggml_backend_dev_type(dev);
         // Only check GPU devices (Vulkan, CUDA, SYCL, etc.)
