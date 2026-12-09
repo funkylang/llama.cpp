@@ -199,7 +199,7 @@ static bool server_check_vram_available(float keep_free_ratio, size_t bytes_need
     size_t total_available_with_reserve = 0;
     int n_devices_checked = 0;
 
-    for (int i = 0; i < ggml_backend_dev_count(); ++i) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         const auto & dev = ggml_backend_dev_get(i);
 
         const auto t = ggml_backend_dev_type(dev);
