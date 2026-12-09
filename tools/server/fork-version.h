@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-09 15:38:38 Device-side parallel KV migration (zero bank, async streams)"
+#define FORK_VERSION "2026-12-09 17:27:05 Implement round-robin scheduling for stream mode"

@@ -89,6 +89,9 @@ struct stream_mode_state {
     // work. Stream mode never mixes slots in one llama_process — each round builds
     // the batch for the focused slot only (see pre_decode / update_slots).
     int32_t sched_current = -1;   // locked slot, or -1 when none
+
+    // Round-robin position for selecting next active slot
+    int32_t rr_next = 0;          // index to start round-robin search from
 };
 
 // Stream pool admission sizing: cells required for a prompt = round_up(prompt + headroom, chunk).
@@ -3944,9 +3947,19 @@ private:
 
             if (!(sp.sched_current >= 0 && sp.sched_current < (int32_t) slots.size() && has_live_work(slots[sp.sched_current]))) {
                 sp.sched_current = -1;
-                for (auto & slot : slots) {
-                    if (has_live_work(slot)) {
-                        sp.sched_current = slot.id;
+
+                // Round-robin selection among active slots (concepts/stream-management-scheduling.txt):
+                // start from rr_next and cycle through slots with live work
+                const size_t n_slots = slots.size();
+                for (size_t i = 0; i < n_slots; ++i) {
+                    const size_t idx = (sp.rr_next + i) % n_slots;
+                    if (has_live_work(slots[idx])) {
+                        sp.sched_current = slots[idx].id;
+                        // Set rr_next to the position after the selected slot for next time
+                        sp.rr_next = (idx + 1) % n_slots;
+
+                        SRV_INF("stream: round-robin selected slot %d at index %zu (rr_next=%d)\n",
+                                sp.sched_current, idx, sp.rr_next);
                         break;
                     }
                 }
