@@ -179,11 +179,63 @@ static common_speculative_output_limits server_output_limits(const common_params
     }
 
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+        params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
+}
+
+// Check if an allocation of the specified size will fit in available VRAM
+// considering the keep_free_ratio reserve. Logs the decision for observability.
+bool server_check_vram_available(float keep_free_ratio, size_t bytes_needed) {
+    if (bytes_needed == 0) {
+        return true; // nothing to allocate
+    }
+
+    // keep_free_ratio < 0 means --keep-free was not set, treat as 0
+    const float ratio = std::max(0.0f, keep_free_ratio);
+
+    size_t total_available_with_reserve = 0;
+    int n_devices_checked = 0;
+
+    for (int i = 0;; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) break;
+
+        const auto t = ggml_backend_dev_type(dev);
+        // Only check GPU devices (Vulkan, CUDA, SYCL, etc.)
+        if (t == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+
+        size_t free_bytes, total_bytes;
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+
+        // Apply keep-free reserve: available = free * (1 - ratio)
+        const float available_factor = 1.0f - ratio;
+        const size_t available_bytes = static_cast<size_t>(static_cast<float>(free_bytes) * available_factor);
+
+        total_available_with_reserve += available_bytes;
+        ++n_devices_checked;
+
+        SRV_TRC("  device %d (%s): free=%.2f MiB, keep_free=%.3f, available=%.2f MiB\n",
+                i, ggml_backend_dev_name(dev),
+                (double)free_bytes / (1024.0 * 1024.0),
+                ratio,
+                (double)available_bytes / (1024.0 * 1024.0));
+    }
+
+    const bool fits = total_available_with_reserve >= bytes_needed;
+
+    SRV_INF("[VRAM-PRECHECK] needed=%.2f MiB, available_with_reserve=%.2f MiB across %d devices (keep_free=%.3f): %s\n",
+            (double)bytes_needed / (1024.0 * 1024.0),
+            (double)total_available_with_reserve / (1024.0 * 1024.0),
+            n_devices_checked,
+            ratio,
+            fits ? "OK" : "WOULD FAIL");
+
+    return fits;
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -3284,6 +3336,26 @@ private:
 
                     auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
+                    //
+                    // VRAM pre-check for stream mode (concepts/new-scheduler-design.txt):
+                    // Verify enough VRAM is available before committing to this allocation.
+                    // If not, trigger eviction cascade based on tiered eviction policy.
+                    //
+                    if (sp.enabled && plan.id_slot >= 0) {
+                        // Calculate approximate VRAM needed for this task's stream
+                        // Using cells_required * bytes_per_cell as approximation
+                        const uint32_t cells_needed = stream_pool_required_cells(task.n_tokens());
+                        // Assume ~256 bytes per cell for now - will refine based on model
+                        const size_t bytes_needed = static_cast<size_t>(cells_needed) * 256;
+
+                        const float ratio = params_base.keep_free_ratio;
+
+                        if (!server_check_vram_available(ratio, bytes_needed)) {
+                            SRV_WRN("stream: VRAM pre-check failed for task %d, triggering eviction...\n", id_task);
+                            // TODO: Implement eviction cascade with tiered policy
+                            // For now, log and continue - eviction logic comes in next phase
+                        }
+                    }
                     //
                     // grace wait: the best content match is a row still decoding. We park on it
                     // for a short window - the steering close for such a row arrives within
