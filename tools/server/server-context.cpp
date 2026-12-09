@@ -218,7 +218,7 @@ static bool server_check_vram_available(float keep_free_ratio, size_t bytes_need
         total_available_with_reserve += available_bytes;
         ++n_devices_checked;
 
-        SRV_TRC("  device %d (%s): free=%.2f MiB, keep_free=%.3f, available=%.2f MiB\n",
+        SRV_TRC("  device %zu (%s): free=%.2f MiB, keep_free=%.3f, available=%.2f MiB\n",
                 i, ggml_backend_dev_name(dev),
                 (double)free_bytes / (1024.0 * 1024.0),
                 ratio,
