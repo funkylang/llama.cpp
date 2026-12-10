@@ -164,6 +164,51 @@ static bool stream_pool_ensure_slot_backing(
     return true;
 }
 
+// Stream mode: bind the contexts to `i_slot`'s per-slot pool so KV/SSM/SWA state ops target it.
+// Idempotent — no-op when already bound. Lazily creates the slot's backing on first activation.
+// The prompt-cache save/restore path (prompt_save / restore_entry) reads/writes through the
+// context's ACTIVE memory at seq 0, so it must run with this slot bound; otherwise it would hit
+// whatever pool was last active (the previous round's focused slot). Main and draft/MTP contexts
+// switch in lockstep. The batch/spec captured the prior active memory and are re-pointed because
+// set_active_memory invalidates it underneath them (see update_slots).
+static bool stream_ensure_active_slot(
+        llama_context * ctx_tgt,
+        llama_context * ctx_dft,
+    common_speculative * spec,
+       llama_batch_ext * batch_view,
+               int i_slot,
+        uint32_t n_cells,
+            stream_mode_state & sp) {
+    if (i_slot < 0 || i_slot == sp.active_slot) {
+        return true; // nothing to bind / already bound
+    }
+
+    if (!sp.slot_memories[i_slot]) {
+        if (!stream_pool_ensure_slot_backing(ctx_tgt, ctx_dft, i_slot, n_cells, sp)) {
+            return false;
+        }
+        if (!sp.slot_memories[i_slot]) {
+            return true; // no independent KV cache (e.g. shared-memory MTP): nothing to bind
+        }
+    }
+
+    llama_context_set_active_memory(ctx_tgt, sp.slot_memories[i_slot]);
+    if (batch_view) {
+        llama_batch_ext_set_mem(batch_view, llama_get_memory(ctx_tgt));
+    }
+
+    if (ctx_dft && i_slot < (int32_t)sp.slot_memories_dft.size() && sp.slot_memories_dft[i_slot]) {
+        llama_context_set_active_memory(ctx_dft, sp.slot_memories_dft[i_slot]);
+        if (spec) {
+            common_speculative_sync_batch_mem(spec, llama_get_memory(ctx_dft));
+        }
+    }
+
+    SRV_INF("stream: active memory bound to slot %d\n", i_slot);
+    sp.active_slot = i_slot;
+    return true;
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -3560,6 +3605,14 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    // Stream mode: bind this slot's pool so the prompt-cache save/restore below
+                    // (prompt_save / restore_entry / shared-prefix) reads/writes its own KV +
+                    // SSM/SWA, not whatever pool was last active from a previous round.
+                    if (sp.enabled && slot) {
+                        stream_ensure_active_slot(ctx_tgt, ctx_dft, spec.get(), batch.view.batch.get(),
+                                slot->id, stream_pool_required_cells(task.n_tokens()), sp);
+                    }
+
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, plan.entry_index, plan.is_move, plan.matched_len);
                     }
@@ -4184,36 +4237,15 @@ private:
         // focused slot's KV, not the previous round's. Only on change — consecutive rounds on
         // the same slot keep it.
         if (sp.enabled && sp.sched_current >= 0 && sp.sched_current != sp.active_slot) {
-            // Lazily create this slot's KV backing on its first assignment: allocator + memory
-            // from the context's persisted bytes-per-cell, main and draft in lockstep. The
-            // internal measurement pools were released at init, so this is the only VRAM held.
-            // Initial capacity comes from THIS stream's prompt (has_live_work guarantees a task);
-            // later prompts or long generations grow the pools in 8192-cell chunks.
+            // Lazily create this slot's KV backing on its first assignment and bind it as the
+            // active memory (has_live_work guarantees a task for the capacity math).
             const uint32_t n_cells = stream_pool_required_cells(slots[sp.sched_current].task->n_tokens());
-            if (!stream_pool_ensure_slot_backing(ctx_tgt, ctx_dft, sp.sched_current, n_cells, sp)) {
-                SRV_ERR("stream: failed to back slot %d\n", sp.sched_current);
-                abort_all_slots("stream: failed to back slot " + std::to_string(sp.sched_current));
+            if (!stream_ensure_active_slot(ctx_tgt, ctx_dft, spec.get(), batch.view.batch.get(),
+                    sp.sched_current, n_cells, sp)) {
+                SRV_ERR("stream: failed to bind slot %d\n", sp.sched_current);
+                abort_all_slots("stream: failed to bind slot " + std::to_string(sp.sched_current));
                 return;
             }
-
-            llama_context_set_active_memory(ctx_tgt, sp.slot_memories[sp.sched_current]);
-
-            // The server batch captured the context's memory pointer at construction time and
-            // decode() reads THAT (for position inference), not the context member — re-point it
-            // to the newly active memory. (set_active_memory also destroys the previous
-            // non-external memory, so the stale pointer would otherwise dangle.)
-            llama_batch_ext_set_mem(batch.view.batch.get(), llama_get_memory(ctx_tgt));
-
-            // The draft/MTP context's per-slot pools switch in lockstep. Its decode batches are
-            // long-lived (built at spec init) and captured the original memory, so they must be
-            // re-pointed too — set_active_memory destroys that stale memory underneath them.
-            if (!sp.slot_memories_dft.empty() && sp.sched_current < (int32_t)sp.slot_memories_dft.size()) {
-                llama_context_set_active_memory(ctx_dft, sp.slot_memories_dft[sp.sched_current]);
-                common_speculative_sync_batch_mem(spec.get(), llama_get_memory(ctx_dft));
-            }
-
-            SRV_INF("stream: active memory switched to slot %d\n", sp.sched_current);
-            sp.active_slot = sp.sched_current;
         }
 
         try {
