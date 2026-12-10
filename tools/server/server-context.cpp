@@ -2191,6 +2191,41 @@ private:
         slot.prompt_save(*prompt_cache, params_base.cache_save_min_tokens);
 
         if (has_entry) {
+            // Stream mode: replace this slot's KV pools before restoring - unconditional
+            // delete + fresh allocation sized for the restored conversation (same logic as
+            // new requests: headroom + chunk alignment). No resize/copy: the displaced
+            // contents were just saved above, and the restore replaces whatever remains.
+            // The previously active pool pointer is invalidated by the swap, so re-bind.
+            if (sp.enabled && slot.id < (int32_t)sp.slot_memories.size()) {
+                const uint32_t n_prompt = extracted.prompt.n_tokens();
+                const uint32_t n_cells  = stream_pool_required_cells(n_prompt);
+
+                if (sp.slot_memories[slot.id]) {
+                    llama_memory_free(sp.slot_memories[slot.id]);
+                    sp.slot_memories[slot.id] = nullptr;
+                }
+                sp.allocators[slot.id].reset(); // frees the old pool's device buffers
+
+                if (!sp.slot_memories_dft.empty() && slot.id < (int32_t)sp.slot_memories_dft.size()) {
+                    if (sp.slot_memories_dft[slot.id]) {
+                        llama_memory_free(sp.slot_memories_dft[slot.id]);
+                        sp.slot_memories_dft[slot.id] = nullptr;
+                    }
+                    sp.allocators_dft[slot.id].reset();
+                }
+
+                stream_pool_ensure_slot_backing(ctx_tgt, ctx_dft, slot.id, n_cells, sp);
+
+                if (sp.slot_memories[slot.id]) {
+                    llama_context_set_active_memory(slot.ctx_tgt, sp.slot_memories[slot.id]);
+                    SLT_INF(slot, "stream: pool replaced for cache restore (%u cells for prompt=%u + 4096 headroom)\n",
+                            n_cells, n_prompt);
+                }
+                if (ctx_dft && slot.id < (int32_t)sp.slot_memories_dft.size() && sp.slot_memories_dft[slot.id]) {
+                    llama_context_set_active_memory(slot.ctx_dft, sp.slot_memories_dft[slot.id]);
+                }
+            }
+
             if (!prompt_cache->restore_entry(slot.prompt, extracted, slot.ctx_tgt, slot.ctx_dft, kv_seq_of(slot.id, slot.ctx_tgt), is_move, matched_len)) {
                 slot.prompt_clear();
                 prompt_cache->append_entry(std::move(extracted)); // not consumed: put it back
