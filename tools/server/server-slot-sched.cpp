@@ -557,26 +557,31 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             classify_prompt(*slot.prompt, lcp_len, qualified, is_all);
 
             // a still-busy row (DECODE or STOP-awaiting-release) is not launchable yet,
-            // but remember it when it is this task's own conversation (ALL match): the
-            // caller may wait briefly - a steering close usually lands within
-            // milliseconds, and the row releases with warm KV for exactly this task.
-            // Under the strict rule a PARTIAL match can never attach to that row, so it
-            // is not a parking target either (parking would end in an attach).
+            // but remember it when it is plausibly this task's own conversation: an ALL
+            // match always qualifies; so does a qualified PARTIAL match, where content is
+            // the only identity - for id-less conversations an interrupted stream close
+            // legitimately diverges the client's continuation from what the row generated
+            // (tokens produced but not delivered), so the next request matches short of
+            // the row's latest checkpoint. The caller parks on such a row for the short
+            // grace window; when it releases, re-selection usually finds an ALL match and
+            // attaches with warm KV. Without this, the task whose own row is still
+            // draining falls straight through to forced-LRU eviction of another stream
+            // (incident 2026-12-10).
             if (slot.is_processing) {
-                if (!is_all) {
-                    SLT_TRC(slot, " - decoding, match=%zu [%s] (no parking: not this conversation)\n",
-                            lcp_len, qualified ? "PART" : "-");
+                if (!qualified) {
+                    SLT_TRC(slot, " - decoding, match=%zu [-] (no parking: not this conversation)\n", lcp_len);
                     continue;
                 }
 
                 candidate cb;
                 cb.slot      = &slot;
                 cb.lcp       = lcp_len;
-                cb.qualified = true; // is_all
+                cb.qualified = true;
                 if (consider_better(cb, busy_best)) {
                     busy_best = std::move(cb);
                 }
-                SLT_TRC(slot, " - decoding, match=%zu [ALL] (grace candidate)\n", lcp_len);
+                SLT_TRC(slot, " - decoding, match=%zu [%s] (grace candidate)\n",
+                        lcp_len, is_all ? "ALL" : "PART");
                 continue;
             }
 
