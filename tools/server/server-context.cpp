@@ -2172,7 +2172,7 @@ private:
     }
 
     // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, int entry_index, bool is_move, int matched_len) {
+    void update_prompt_cache(server_slot & slot, int entry_index, bool is_move, int matched_len, llama_batch_ext * batch_view) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
@@ -2223,6 +2223,14 @@ private:
                 }
                 if (ctx_dft && slot.id < (int32_t)sp.slot_memories_dft.size() && sp.slot_memories_dft[slot.id]) {
                     llama_context_set_active_memory(slot.ctx_dft, sp.slot_memories_dft[slot.id]);
+                }
+
+                // the swap freed the memory objects the shared batch and the spec batches
+                // captured: re-point them at the new active memory (same obligation as
+                // stream_ensure_active_slot) - decode would otherwise dereference a dangling mem.
+                llama_batch_ext_set_mem(batch_view, llama_get_memory(slot.ctx_tgt));
+                if (ctx_dft) {
+                    common_speculative_sync_batch_mem(spec.get(), llama_get_memory(ctx_dft));
                 }
             }
 
@@ -3649,7 +3657,7 @@ private:
                     }
 
                     if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, plan.entry_index, plan.is_move, plan.matched_len);
+                        update_prompt_cache(*slot, plan.entry_index, plan.is_move, plan.matched_len, batch.view.batch.get());
                     }
 
                     // PREFIX SHARING (2026-11-28 Phase 2): the plan picked a live row's
