@@ -1,20 +1,22 @@
 import {
-	describeToolActivity,
-	describeToolCall,
 	formatToolCallLine,
 	groupToolCallRuns,
 	humanizeArgKey,
-	simpleToolArgFields,
-	summarizeToolCalls
-} from '#lib/components/app/chat/ChatMessages/ChatMessage/ChatMessageToolCall/parsers/tool-call-phrasing.ts';
+	simpleToolArgFields
+} from '@ggml-org/llama-harness';
 import { AgenticSectionType, BuiltInTool } from '#lib/enums/index.ts';
 import type { AgenticSection } from '#lib/types/index.ts';
+import {
+	describeToolActivity,
+	describeToolCall,
+	summarizeToolCalls
+} from '#lib/utils/tool-call-phrasing.ts';
 import { describe, expect, it } from 'vitest';
 
 function call(
 	toolName: string,
 	args: Record<string, unknown> | string = {},
-	type = AgenticSectionType.TOOL_CALL,
+	type: AgenticSectionType = AgenticSectionType.TOOL_CALL,
 	toolCallId?: string
 ): AgenticSection {
 	return {
