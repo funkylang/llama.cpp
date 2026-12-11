@@ -596,6 +596,21 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 break;
             }
 
+            // grace-wait return: this row is exactly where the task parked while it was
+            // still busy. Parking already judged it to be this task's conversation (its LCP
+            // then beat every attachable candidate), and an interrupted/steered
+            // continuation legitimately matches a few tokens short of the last checkpoint -
+            // so attach on a qualified partial, but only when the match is large enough to
+            // rule out another conversation's shared prefix having taken over the row while
+            // the task waited (incident 2026-12-11).
+            if (task.grace_row == slot.id && qualified && lcp_len * 2 >= task.tokens.size()) {
+                ret = &slot;
+                SLT_INF(slot, "selected slot %d (GRACE): prompt=%zu, slot=%zu, match=%zu - parked task returns to its row\n",
+                        slot.id, task.tokens.size(), tokens.size(), lcp_len);
+                early_winner = true;
+                break;
+            }
+
             // STRICT RULE (2026-11-28): a partial match NEVER takes over this row - the
             // state belongs to its owner. Rank it anyway: it orders the prompt-cache
             // entries below and is the future prefix-sharing source.
