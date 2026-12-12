@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-11 18:33:16 Stream mode: re-point batch and spec mem after prompt-cache pool swap"
+#define FORK_VERSION "2026-12-12 11:35:27 Merge upstream sync (523 commits) into main with crash fixes"
