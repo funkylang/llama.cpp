@@ -1435,6 +1435,10 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // set by decode() when a stream-mode slot's KV pool grow failed (growth refusal); the eval-loop
+    // catch block consumes it to soft-stop the round instead of aborting every slot
+    bool stream_kv_grow_refused = false;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     // sticky big-prefill: keep dedicating rounds to the same slot until its
@@ -3575,8 +3579,12 @@ private:
                             }
 
                             if (!server_check_vram_available(ratio, bytes_needed)) {
-                                SRV_ERR("stream: still insufficient VRAM for task %d after evictions\n", id_task);
-                                // TODO: Handle allocation failure - reject or defer task?
+                                // growth refusal (case 2): even after evicting every candidate the
+                                // server cannot create more space. Reject the task; the client is
+                                // expected to requeue when it sees the overload error.
+                                LOG_INF("[KV-GROW-REFUSED] task %d: VRAM exhausted after eviction attempts (%zu bytes needed)\n", id_task, bytes_needed);
+                                send_error(task, "stream overload: KV capacity exhausted", ERROR_TYPE_SERVER_OVERLOADED);
+                                break; // drop the task
                             } else {
                                 SRV_INF("stream: eviction succeeded, sufficient VRAM now available\n");
                             }
@@ -4466,6 +4474,14 @@ private:
                     continue;
                 }
             } catch (const std::exception & e) {
+                if (stream_kv_grow_refused) {
+                    // growth refusal for the focused stream only: that slot is already released and
+                    // its client got the 503; end this round and keep every other stream running
+                    stream_kv_grow_refused = false;
+                    LOG_INF("srv: evaluation round ended by growth refusal, continuing with remaining streams\n");
+                    break; // stop any further processing
+                }
+
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
@@ -5702,6 +5718,30 @@ private:
         });
 
         if (ret != 0) {
+            // stream mode: each slot has its own dedicated KV pool. A FAILED_PREPARE (ret == 1)
+            // on the focused slot means its pool ran out and the chunk-grow could not create more
+            // space - growth refusal for that one stream only. Send the shared overload signal so
+            // the client can requeue; leave every other stream's independent pool untouched.
+            if (sp.enabled && ret == 1) {
+                for (auto & slot : slots) {
+                    if (slot.id != sp.sched_current || !slot.is_processing()) {
+                        continue;
+                    }
+
+                    LOG_INF("[KV-GROW-REFUSED] slot %d: KV pool grow failed during decode, off=%d, n_batch=%d\n",
+                            sp.sched_current, off, n_batch);
+                    stream_kv_grow_refused = true;
+                    send_error(slot, "stream overload: KV capacity exhausted", ERROR_TYPE_SERVER_OVERLOADED);
+                    slot.release();
+                    slot.prompt_clear();
+                }
+
+                // throw so the caller leaves the evaluation loop (a plain return false would retry
+                // this batch against the just-released slot); the catch block turns this specific
+                // case into a soft stop that keeps every other stream running
+                throw std::runtime_error("stream KV growth refused");
+            }
+
             {
                 std::string err;
 
