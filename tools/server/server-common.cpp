@@ -134,12 +134,21 @@ json format_error_response(const std::string & message, const enum error_type ty
             type_str = "exceed_context_size_error";
             code = 400;
             break;
+        case ERROR_TYPE_SERVER_OVERLOADED:
+            type_str = "overloaded_error";
+            code = 503;
+            break;
     }
-    return json {
-        {"code", code},
+    json res {
+        {"code",    code},
         {"message", message},
-        {"type", type_str},
+        {"type",    type_str},
     };
+    if (type == ERROR_TYPE_SERVER_OVERLOADED) {
+        // pacing hint for clients; carried in-band so the HTTP layer can lift it to Retry-After
+        res["retry_after"] = SERVER_OVERLOAD_RETRY_AFTER_SEC;
+    }
+    return res;
 }
 
 //

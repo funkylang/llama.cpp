@@ -67,7 +67,12 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+    ERROR_TYPE_SERVER_OVERLOADED, // custom error: admission queue full/timeout or KV capacity exhausted
 };
+
+// pacing hint sent as Retry-After on overloaded_error responses;
+// must match the --stream-queue-timeout-ms default (see server-context.cpp)
+constexpr int SERVER_OVERLOAD_RETRY_AFTER_SEC = 120;
 
 // thin wrapper around common_grammar_trigger with (de)serialization functions
 struct server_grammar_trigger {

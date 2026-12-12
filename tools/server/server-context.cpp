@@ -6316,6 +6316,14 @@ struct server_res_generator : server_res_spipe {
     }
     void error(const json & error_data) {
         status = json_value(error_data, "code", 500);
+        // OpenAI-compatible overload pacing hint: header carries it, body stays standard
+        if (json_value(error_data, "type", std::string("")) == "overloaded_error") {
+            headers["Retry-After"] = std::to_string(json_value(error_data, "retry_after", SERVER_OVERLOAD_RETRY_AFTER_SEC));
+            json body = error_data;
+            body.erase("retry_after");
+            data = safe_json_to_str({{ "error", body }});
+            return;
+        }
         data = safe_json_to_str({{ "error", error_data }});
     }
 };
