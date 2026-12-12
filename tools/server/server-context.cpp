@@ -3648,8 +3648,9 @@ private:
 
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
+                        // (stream mode: subject to the admission cap, see defer_capacity)
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
+                        queue_tasks.defer_capacity(std::move(task));
                         break;
                     }
 
@@ -3657,7 +3658,7 @@ private:
                         // if requested slot is unavailable, we defer this task for processing later;
                         // STOP rows count as unavailable: their release sweep does the teardown
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
+                        queue_tasks.defer_capacity(std::move(task));
                         break;
                     }
 
@@ -3676,7 +3677,7 @@ private:
                         child_slots = get_free_slots(n_child_tasks, slot->id);
                         if (child_slots.size() < n_child_tasks) {
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
-                            queue_tasks.defer(std::move(task));
+                            queue_tasks.defer_capacity(std::move(task));
                             break;
                         }
                     }
@@ -6217,6 +6218,15 @@ bool server_context::load_model(common_params & params) {
 
 void server_context::start_loop() {
     auto & params = impl->params_base;
+    // Stream mode admission queue: cap the capacity waits so overload is reported to clients
+    // (503 overloaded_error) instead of accumulating as unbounded waiting work. Non-stream
+    // modes leave the queue unbounded (deferred_capacity_max stays -1).
+    if (params.kv_cache_mode == COMMON_KV_CACHE_MODE_STREAM) {
+        impl->queue_tasks.set_deferred_capacity_max(params.stream_queue_max);
+        impl->queue_tasks.on_defer_capacity_rejected_cb([this](server_task && task) {
+            impl->send_error(std::move(task), "stream admission queue full", ERROR_TYPE_SERVER_OVERLOADED);
+        });
+    }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }
 

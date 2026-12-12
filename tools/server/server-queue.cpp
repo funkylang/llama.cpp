@@ -81,6 +81,32 @@ void server_queue::defer(server_task && task) {
     condition_tasks.notify_one();
 }
 
+void server_queue::defer_capacity(server_task && task) {
+    const int id_task = task.id;
+    bool accepted = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (deferred_capacity_max > 0 && (int) queue_tasks_deferred.size() >= deferred_capacity_max) {
+            // admission queue full: do not accumulate more waiting work - reject it; the
+            // receiver callback delivers the 503 overloaded_error for this task
+            LOG_INF("[ADMISSION] reject task %d: capacity wait queue full (%d/%d)\n",
+                    id_task, (int) queue_tasks_deferred.size(), deferred_capacity_max);
+        } else {
+            QUE_DBG("defer task (capacity wait), id = %d\n", task.id);
+            queue_tasks_deferred.push_back(std::move(task));
+            time_last_task = ggml_time_ms();
+            accepted = true;
+        }
+    }
+    if (accepted) {
+        condition_tasks.notify_one();
+        return;
+    }
+    // never drop the task silently: without a receiver the request would hang forever
+    GGML_ASSERT(on_defer_capacity_rejected);
+    on_defer_capacity_rejected(std::move(task));
+}
+
 int server_queue::get_new_id() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     int new_id = id++;

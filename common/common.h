@@ -525,6 +525,10 @@ struct common_params {
     // negative = unset (standard fit procedure), 0 <= value < 1 = switch to kv-split with this ratio
     float keep_free_ratio = -1.0f;
 
+    // stream mode: max tasks queued while waiting for capacity; when full, newer tasks
+    // are rejected with 503 overloaded_error instead of accumulating unbounded waiting work
+    int32_t stream_queue_max = 5;
+
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 

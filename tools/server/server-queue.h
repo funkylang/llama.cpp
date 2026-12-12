@@ -28,6 +28,9 @@ private:
     // note: kept as a member so that cleanup_pending_task() can also reach them
     std::deque<server_task> queue_tasks_unhandled;
 
+    // admission cap for queue_tasks_deferred capacity waits (-1 = unlimited, non-stream modes)
+    int deferred_capacity_max = -1;
+
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
 
@@ -46,6 +49,8 @@ private:
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+    // fired when defer_capacity() rejects a task because the capacity wait queue is full
+    std::function<void(server_task &&)>       on_defer_capacity_rejected;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -58,6 +63,11 @@ public:
 
     // Add a new task, but defer until one slot is available
     void defer(server_task && task);
+
+    // Defer a task that waits for stream capacity. Unlike defer(), subject to the admission
+    // cap (set_deferred_capacity_max): when the queue is full the task is NOT enqueued and
+    // on_defer_capacity_rejected delivers the 503 overloaded_error instead.
+    void defer_capacity(server_task && task);
 
     // Get the next id for creating a new task
     int get_new_id();
@@ -130,6 +140,19 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // Admission queue cap for capacity-wait deferrals: max tasks held in queue_tasks_deferred
+    // (-1 disables). Stream mode only; must be called before start_loop().
+    void set_deferred_capacity_max(int n) {
+        deferred_capacity_max = n;
+    }
+
+    // Called with a task rejected because the capacity wait queue is full; the receiver MUST
+    // respond to that task (503 overloaded_error) so its reader never hangs. Must be called
+    // before start_loop().
+    void on_defer_capacity_rejected_cb(std::function<void(server_task &&)> callback) {
+        on_defer_capacity_rejected = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

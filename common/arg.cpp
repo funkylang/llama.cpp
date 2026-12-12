@@ -3023,6 +3023,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KEEP_FREE"));
     add_opt(common_arg(
+        { "--stream-queue-max" }, "N",
+        string_format("stream mode: maximum number of tasks queued while waiting for stream capacity; "
+                      "excess requests are rejected with 503 overloaded_error (default: %d)", params.stream_queue_max),
+        [](common_params & params, const std::string & value) {
+            int n = -1;
+            try {
+                n = std::stoi(value);
+            } catch (const std::exception &) {
+                throw std::invalid_argument(string_format("error: invalid value for --stream-queue-max: '%s'", value.c_str()));
+            }
+            if (n < 1) {
+                throw std::invalid_argument("error: --stream-queue-max must be >= 1");
+            }
+            params.stream_queue_max = n;
+        }
+    ).set_env("LLAMA_ARG_STREAM_QUEUE_MAX"));
+    add_opt(common_arg(
         {"--check-tensors"},
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
         [](common_params & params) {
