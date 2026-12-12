@@ -1142,12 +1142,31 @@ static int server_find_eviction_candidate(const std::vector<server_slot> & slots
         return -1;
     }
 
+    const int64_t now_us = ggml_time_us();
     const int32_t n_slots = static_cast<int32_t>(slots.size());
     int best_idx = -1;
     int best_tier = 101; // Start higher than any valid tier
 
     for (size_t i = 0; i < slots.size(); ++i) {
         const auto & slot = slots[i];
+
+        // Victim protection: a row holding an active grace-wait reservation, or a stream that
+        // was just stopped and immediately re-acquired, must not be evicted - the handover is
+        // about to reuse its warm KV.
+        if (slot.slot_table) {
+            int64_t ago_ms = 0;
+            switch (slot.slot_table->eviction_guard(slot.id, now_us, &ago_ms)) {
+                case server_slot_table::EVICT_GUARD_WAITER:
+                    SRV_INF("[EVICT-SKIP] stream %d skipped as victim: waiter active\n", slot.id);
+                    continue;
+                case server_slot_table::EVICT_GUARD_REACTIVATED:
+                    SRV_INF("[EVICT-SKIP] stream %d skipped as victim: reactivated %lld ms ago\n",
+                            slot.id, (long long) ago_ms);
+                    continue;
+                default:
+                    break;
+            }
+        }
 
         const int tier = server_eviction_tier(slot, rr_next_index, n_slots);
 

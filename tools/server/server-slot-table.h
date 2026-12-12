@@ -51,6 +51,8 @@ private:
         int           task_id  = -1;    // owner of the row while DECODE/STOP; join key for close -> STOP
         int           waiter_id = -1;   // a deferred task queued on this busy row (grace wait);
                                         // cleared by finish_or_stop or when it launches / gives up
+        int64_t       attached_us = 0;  // ggml_time_us() of the last begin_decode() launch;
+                                        // eviction grace: freshly reactivated rows are no victims
         server_slot * slot     = nullptr;
 
         bool is_busy() const { return status != ROW_IDLE; }
@@ -200,6 +202,20 @@ public:
     // never trigger this; only a starved incumbent does. Evicted rows hold
     // absolute priority on reschedule. Returns -1 when nothing is evictable.
     int evict_smallest_running(size_t n_cells_needed);
+
+    // Victim protection for the eviction cascade (admission path). A row must be
+    // SKIPPED as an eviction victim when a grace-wait reservation is pending on it
+    // or when a task was launched on it within REACTIVATE_GRACE_MS — those streams
+    // are being handed off and their warm KV is exactly what the follow-up request
+    // will reuse. Sets *out_ago_ms to how many ms ago the reactivation happened
+    // (only meaningful for EVICT_GUARD_REACTIVATED).
+    enum evict_guard_t : uint8_t {
+        EVICT_GUARD_NONE       = 0,
+        EVICT_GUARD_WAITER     = 1, // grace-wait task parked on this row
+        EVICT_GUARD_REACTIVATED = 2, // task attached within REACTIVATE_GRACE_MS
+    };
+    static constexpr int64_t REACTIVATE_GRACE_MS = 5000;
+    evict_guard_t eviction_guard(int id_row, int64_t now_us, int64_t * out_ago_ms) const;
 
     // ------------------------------------------------------------------
     // lifecycle observation

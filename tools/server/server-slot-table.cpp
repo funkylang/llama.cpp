@@ -105,9 +105,10 @@ server_slot_table::claim_t server_slot_table::claim_or_wait(const std::string & 
         // Rule 1: same-key takeover of a reserved idle row.
         int idle_same_key = find_idle_for_key(key);
         if (idle_same_key >= 0) {
-            rows_[idle_same_key].status  = ROW_DECODE;
-            rows_[idle_same_key].task_id = task_id;
-            *out_id                      = idle_same_key;
+            rows_[idle_same_key].status      = ROW_DECODE;
+            rows_[idle_same_key].task_id     = task_id;
+            rows_[idle_same_key].attached_us = ggml_time_us();
+            *out_id                          = idle_same_key;
             SRV_INF("slot_table: claim row %d for task %d (same-key takeover)\n", idle_same_key, task_id);
             return CLAIM_OK;
         }
@@ -131,6 +132,7 @@ server_slot_table::claim_t server_slot_table::claim_or_wait(const std::string & 
     rows_[best].status           = ROW_DECODE;
     rows_[best].task_id          = task_id;
     rows_[best].prompt_cache_key = key; // reservation follows the claim ("" clears a stolen one)
+    rows_[best].attached_us      = ggml_time_us();
     *out_id                      = best;
     SRV_INF("slot_table: claim row %d for task %d%s\n", best, task_id, key.empty() ? "" : " (keyed)");
     return CLAIM_OK;
@@ -228,6 +230,7 @@ void server_slot_table::begin_decode(int id_row, int task_id, const std::string 
     r.status           = ROW_DECODE;
     r.task_id          = task_id;
     r.prompt_cache_key = key; // reservation follows the launch ("" for unkeyed)
+    r.attached_us      = ggml_time_us();
 }
 
 bool server_slot_table::is_stopped(int id_row) {
@@ -293,4 +296,32 @@ int server_slot_table::evict_smallest_running(size_t n_cells_needed) {
     (void)n_cells_needed;
     SRV_WRN("slot_table: evict_smallest_running(%zu) not implemented (Phase 3)\n", n_cells_needed);
     return -1;
+}
+
+server_slot_table::evict_guard_t server_slot_table::eviction_guard(int id_row, int64_t now_us, int64_t * out_ago_ms) const {
+    if (out_ago_ms) {
+        *out_ago_ms = 0;
+    }
+    if (id_row < 0 || (size_t)id_row >= rows_.size()) {
+        return EVICT_GUARD_NONE;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto & r = rows_[id_row];
+
+    if (r.waiter_id >= 0) {
+        return EVICT_GUARD_WAITER;
+    }
+
+    if (r.attached_us > 0) {
+        const int64_t ago_ms = (now_us - r.attached_us) / 1000;
+        if (ago_ms <= REACTIVATE_GRACE_MS) {
+            if (out_ago_ms) {
+                *out_ago_ms = ago_ms;
+            }
+            return EVICT_GUARD_REACTIVATED;
+        }
+    }
+
+    return EVICT_GUARD_NONE;
 }
