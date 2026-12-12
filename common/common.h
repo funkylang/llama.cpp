@@ -529,6 +529,10 @@ struct common_params {
     // are rejected with 503 overloaded_error instead of accumulating unbounded waiting work
     int32_t stream_queue_max = 5;
 
+    // stream mode: how long a task may wait in the admission queue before being rejected
+    // with 503 overloaded_error (milliseconds); <= 0 disables the timeout
+    int32_t stream_queue_timeout_ms = 120000;
+
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 

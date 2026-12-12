@@ -6223,8 +6223,9 @@ void server_context::start_loop() {
     // modes leave the queue unbounded (deferred_capacity_max stays -1).
     if (params.kv_cache_mode == COMMON_KV_CACHE_MODE_STREAM) {
         impl->queue_tasks.set_deferred_capacity_max(params.stream_queue_max);
-        impl->queue_tasks.on_defer_capacity_rejected_cb([this](server_task && task) {
-            impl->send_error(std::move(task), "stream admission queue full", ERROR_TYPE_SERVER_OVERLOADED);
+        impl->queue_tasks.set_deferred_capacity_timeout_ms(params.stream_queue_timeout_ms);
+        impl->queue_tasks.on_defer_capacity_rejected_cb([this](server_task && task, const std::string & reason) {
+            impl->send_error(std::move(task), "stream overload: " + reason, ERROR_TYPE_SERVER_OVERLOADED);
         });
     }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);

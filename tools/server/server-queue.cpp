@@ -93,6 +93,9 @@ void server_queue::defer_capacity(server_task && task) {
                     id_task, (int) queue_tasks_deferred.size(), deferred_capacity_max);
         } else {
             QUE_DBG("defer task (capacity wait), id = %d\n", task.id);
+            if (task.defer_since_ms < 0) {
+                task.defer_since_ms = ggml_time_ms();
+            }
             queue_tasks_deferred.push_back(std::move(task));
             time_last_task = ggml_time_ms();
             accepted = true;
@@ -104,7 +107,34 @@ void server_queue::defer_capacity(server_task && task) {
     }
     // never drop the task silently: without a receiver the request would hang forever
     GGML_ASSERT(on_defer_capacity_rejected);
-    on_defer_capacity_rejected(std::move(task));
+    on_defer_capacity_rejected(std::move(task), "admission queue full");
+}
+
+void server_queue::expire_deferred_capacity_waits() {
+    if (deferred_capacity_timeout_ms <= 0) {
+        return; // timeout disabled
+    }
+    const int64_t now = ggml_time_ms();
+    std::vector<server_task> expired;
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
+            if (it->defer_since_ms >= 0 && it->defer_since_ms + deferred_capacity_timeout_ms <= now) {
+                expired.push_back(std::move(*it));
+                it = queue_tasks_deferred.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // fire the rejection callbacks without holding mutex_tasks (they send results, which
+    // take other locks)
+    for (auto & task : expired) {
+        LOG_INF("[ADMISSION] reject task %d: capacity wait timeout (%lld ms)\n",
+                task.id, (long long) (now - task.defer_since_ms));
+        GGML_ASSERT(on_defer_capacity_rejected);
+        on_defer_capacity_rejected(std::move(task), "capacity wait timeout");
+    }
 }
 
 int server_queue::get_new_id() {
@@ -114,28 +144,34 @@ int server_queue::get_new_id() {
 }
 
 void server_queue::pop_deferred_task(int id_slot) {
-    std::unique_lock<std::mutex> lock(mutex_tasks);
-    if (!queue_tasks_deferred.empty()) {
-        // try to find a task that uses the specified slot
-        bool found = false;
-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-            if (it->id_slot == id_slot) {
-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
-                queue_tasks.emplace_front(std::move(*it));
-                queue_tasks_deferred.erase(it);
-                found = true;
-                break;
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (!queue_tasks_deferred.empty()) {
+            // try to find a task that uses the specified slot
+            bool found = false;
+            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                if (it->id_slot == id_slot) {
+                    QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+                    it->defer_since_ms = -1; // promoted: admission wait is over
+                    queue_tasks.emplace_front(std::move(*it));
+                    queue_tasks_deferred.erase(it);
+                    found = true;
+                    break;
+                }
+            }
+            // if not tasks found using the slot, just pop the first deferred task (default behavior)
+            if (!found) {
+                QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
+                queue_tasks_deferred.front().defer_since_ms = -1; // promoted: admission wait is over
+                queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+                queue_tasks_deferred.pop_front();
             }
         }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
-        if (!found) {
-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
-            queue_tasks_deferred.pop_front();
-        }
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
     }
-    time_last_task = ggml_time_ms();
-    condition_tasks.notify_one();
+    // capacity just freed: reject any capacity waits that outlived their admission timeout
+    expire_deferred_capacity_waits();
 }
 
 void server_queue::wait_until_no_sleep() {
@@ -331,6 +367,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         if (process_new_tasks(false)) {
             break; // terminate
         }
+
+        // reject capacity-wait tasks that outlived their admission timeout
+        expire_deferred_capacity_waits();
 
         // all tasks in the current loop is processed, slots data is now ready
         QUE_DBG("%s", "update slots\n");

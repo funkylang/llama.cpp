@@ -30,6 +30,8 @@ private:
 
     // admission cap for queue_tasks_deferred capacity waits (-1 = unlimited, non-stream modes)
     int deferred_capacity_max = -1;
+    // admission timeout for capacity waits in ms (0 = disabled)
+    int deferred_capacity_timeout_ms = 0;
 
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
@@ -49,8 +51,8 @@ private:
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
-    // fired when defer_capacity() rejects a task because the capacity wait queue is full
-    std::function<void(server_task &&)>       on_defer_capacity_rejected;
+    // fired when defer_capacity() rejects a task (queue full or wait timed out)
+    std::function<void(server_task &&, const std::string & reason)> on_defer_capacity_rejected;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -148,10 +150,17 @@ public:
         deferred_capacity_max = n;
     }
 
-    // Called with a task rejected because the capacity wait queue is full; the receiver MUST
-    // respond to that task (503 overloaded_error) so its reader never hangs. Must be called
+    // Admission timeout for capacity-wait deferrals, in ms (0 disables). Must be called
     // before start_loop().
-    void on_defer_capacity_rejected_cb(std::function<void(server_task &&)> callback) {
+    void set_deferred_capacity_timeout_ms(int t) {
+        deferred_capacity_timeout_ms = t;
+    }
+
+    // Called with a task rejected from the capacity wait queue (full or timed out); the
+    // receiver MUST respond to that task (503 overloaded_error) so its reader never hangs.
+    // reason describes the rejection for the client-facing message. Must be called before
+    // start_loop().
+    void on_defer_capacity_rejected_cb(std::function<void(server_task &&, const std::string & reason)> callback) {
         on_defer_capacity_rejected = std::move(callback);
     }
 
@@ -166,6 +175,10 @@ public:
 
 private:
     void cleanup_pending_task(int id_target);
+
+    // reject capacity-wait tasks that exceeded deferred_capacity_timeout_ms; safe to call
+    // from any context (takes the lock itself, fires callbacks without holding it)
+    void expire_deferred_capacity_waits();
 
     // process all pending tasks in the queue
     // returns true if the queue is terminated, false if there is no more task to process

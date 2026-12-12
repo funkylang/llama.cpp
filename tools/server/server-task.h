@@ -181,6 +181,10 @@ struct server_task {
     int      grace_row      = -1;
     int64_t  grace_until_ms = -1;
 
+    // stream capacity admission wait (defer_capacity): when the task was first queued,
+    // in ggml_time_ms(); -1 when not waiting. Cleared once the task is promoted.
+    int64_t defer_since_ms = -1;
+
     // OpenAI prompt_cache_key: stable per-conversation identifier (usually a UUID)
     // that routes this task to the slot holding its conversation state.
     // Child tasks inherit it: they share the parent's conversation.

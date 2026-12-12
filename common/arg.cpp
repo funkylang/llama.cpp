@@ -3040,6 +3040,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_STREAM_QUEUE_MAX"));
     add_opt(common_arg(
+        { "--stream-queue-timeout-ms" }, "T",
+        string_format("stream mode: maximum time a request may wait in the admission queue before "
+                      "being rejected with 503 overloaded_error, in milliseconds (default: %d; 0 disables)",
+                      params.stream_queue_timeout_ms),
+        [](common_params & params, const std::string & value) {
+            int t = -1;
+            try {
+                t = std::stoi(value);
+            } catch (const std::exception &) {
+                throw std::invalid_argument(string_format("error: invalid value for --stream-queue-timeout-ms: '%s'", value.c_str()));
+            }
+            if (t < 0) {
+                throw std::invalid_argument("error: --stream-queue-timeout-ms must be >= 0");
+            }
+            params.stream_queue_timeout_ms = t;
+        }
+    ).set_env("LLAMA_ARG_STREAM_QUEUE_TIMEOUT_MS"));
+    add_opt(common_arg(
         {"--check-tensors"},
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
         [](common_params & params) {
