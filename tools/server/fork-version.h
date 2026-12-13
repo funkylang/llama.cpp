@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-13 13:29:15 Fix MTP state width in kvfit for hidden-chunk models"
+#define FORK_VERSION "2026-12-13 15:01:03 Extract server_model_set from server_context_impl (multi-model Phase A)"

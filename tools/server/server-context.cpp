@@ -1328,7 +1328,18 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
-struct server_context_impl {
+
+// ============================================================================
+// Per-model context set: one llama_model/llama_context pair plus its
+// speculative machinery, slots, and the task-driven decode loop that serves
+// them. server_context_impl owns exactly one such set (multi-model support,
+// Phase A); keeping all per-model state here is what lets additional sets
+// run side by side later. The set object outlives sleeping states: destroy()
+// empties its contents and a reload refills it - references bound into it
+// stay valid for the life of the server.
+// ==========================================================================
+struct server_model_set {
+    friend struct server_context_impl;
     friend struct server_context;
 
 public:
@@ -1357,27 +1368,14 @@ public:
         return mtmd_cap.chat;
     }
 
-    server_decision_context decision;
-
     server_queue    queue_tasks;
-    server_response queue_results;
-
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
-    server_state_callback_t callback_state = [](server_state, json) -> void {};
-
-    server_context_impl() {
-        mtmd_helper_log_set(common_log_default_callback, nullptr);
-    }
-
-    ~server_context_impl() {
-        if (!sleeping) {
-            // destroy() is already called when entering sleeping state
-            // we don't call it again here to avoid double free
-            destroy();
-        }
-    }
+    // shared plumbing bound at construction: results post to the server-wide
+    // response bus; state changes notify the shell's callback
+    server_model_set(server_response & queue_results, server_state_callback_t & callback_state) :
+        queue_results(queue_results), callback_state(callback_state) {}
 
     server_metrics get_metrics() const {
         return metrics;
@@ -1387,32 +1385,14 @@ public:
         metrics.reset_bucket();
     }
 
-    // Apply the Phase 1 close routing to a response reader (see create_response).
-    // A closed connection marks its tasks STOP in the slot table; the decode loop
-    // honors STOP rows at the next cycle boundary. Tasks the table does not track
-    // (still queued / never launched) fall back to the legacy CANCEL task, which
-    // also cleans up their queue entries. No-op when disabled via
-    // LLAMA_SERVER_TABLE_STOP=0 or before the table is built.
-    void apply_task_cancel_routing(server_response_reader & reader) {
-        if (!table_stop_enabled || !slot_table) {
-            return;
-        }
-
-        reader.on_task_cancelled = [this](int id_task) {
-            if (!slot_table->request_stop(id_task)) {
-                server_task task(SERVER_TASK_TYPE_CANCEL);
-                task.id        = queue_tasks.get_new_id();
-                task.id_target = id_task;
-                queue_tasks.post(std::move(task), true);
-            }
-        };
-    }
-
 private:
-    // note: accessing these fields outside of this class is not thread-safe
-    // use server_context methods instead
+    server_response & queue_results;
+    server_state_callback_t & callback_state;
 
     common_params params_base;
+
+    // decision context for this model (routes read it through the shell)
+    server_decision_context decision;
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
@@ -1486,9 +1466,61 @@ private:
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
 
-    bool sleeping = false;
-
     int64_t t_last_load_progress_ms = 0;
+
+    struct load_progress_data {
+        server_model_set * set;
+        std::string stage;
+        std::vector<std::string> stages;
+        int64_t t_last_load_progress_ms = 0;
+        load_progress_data(server_model_set * set, const std::string & stage) : set(set), stage(stage) {}
+    };
+
+    static bool load_progress_callback(float progress, void * user_data) {
+        auto * d = static_cast<load_progress_data *>(user_data);
+        GGML_ASSERT(d);
+        // always emit the first and final sample; throttle the rest to one per 200ms
+        {
+            auto & t_last = d->t_last_load_progress_ms;
+            const int64_t t_now = ggml_time_ms();
+            const bool first = t_last == 0;
+            const bool done  = progress >= 1.0f;
+            const bool throttled = !first && !done && (t_now - t_last) < 200;
+            if (throttled) {
+                return true;
+            }
+            t_last = t_now;
+        }
+        if (d->set->callback_state) {
+            d->set->callback_state(SERVER_STATE_LOADING, {
+                {"stages", d->stages},
+                {"current", d->stage},
+                {"value", progress},
+            });
+        }
+        return true;
+    }
+
+    // Apply the Phase 1 close routing to a response reader (see create_response).
+    // A closed connection marks its tasks STOP in the slot table; the decode loop
+    // honors STOP rows at the next cycle boundary. Tasks the table does not track
+    // (still queued / never launched) fall back to the legacy CANCEL task, which
+    // also cleans up their queue entries. No-op when disabled via
+    // LLAMA_SERVER_TABLE_STOP=0 or before the table is built.
+    void apply_task_cancel_routing(server_response_reader & reader) {
+        if (!table_stop_enabled || !slot_table) {
+            return;
+        }
+
+        reader.on_task_cancelled = [this](int id_task) {
+            if (!slot_table->request_stop(id_task)) {
+                server_task task(SERVER_TASK_TYPE_CANCEL);
+                task.id        = queue_tasks.get_new_id();
+                task.id_target = id_task;
+                queue_tasks.post(std::move(task), true);
+            }
+        };
+    }
 
     void destroy() {
         // Clean up stream mode before tearing down the context: free each slot's memory
@@ -1528,64 +1560,11 @@ private:
         mctx = nullptr;
     }
 
-    void handle_sleeping_state(bool new_state) {
-        GGML_ASSERT(sleeping != new_state);
-        if (new_state) {
-            if (callback_state) {
-                callback_state(SERVER_STATE_SLEEPING, {});
-                // note: for sleeping == false, event is emitted by load_model()
-            }
-            SRV_INF("%s", "server is entering sleeping state\n");
-            destroy();
-        } else {
-            SRV_INF("%s", "server is exiting sleeping state\n");
-            if (!load_model(params_base)) {
-                GGML_ABORT("failed to reload model after sleeping");
-            }
-        }
-        sleeping = new_state;
-    }
-
-    struct load_progress_data {
-        server_context_impl * ctx;
-        std::string stage;
-        std::vector<std::string> stages;
-        int64_t t_last_load_progress_ms = 0;
-        load_progress_data(server_context_impl * ctx, const std::string & stage) : ctx(ctx), stage(stage) {}
-    };
-    static bool load_progress_callback(float progress, void * user_data) {
-        auto * d = static_cast<load_progress_data *>(user_data);
-        GGML_ASSERT(d);
-        // always emit the first and final sample; throttle the rest to one per 200ms
-        {
-            auto & t_last = d->t_last_load_progress_ms;
-            const int64_t t_now = ggml_time_ms();
-            const bool first = t_last == 0;
-            const bool done  = progress >= 1.0f;
-            const bool throttled = !first && !done && (t_now - t_last) < 200;
-            if (throttled) {
-                return true;
-            }
-            t_last = t_now;
-        }
-        if (d->ctx->callback_state) {
-            d->ctx->callback_state(SERVER_STATE_LOADING, {
-                {"stages", d->stages},
-                {"current", d->stage},
-                {"value", progress},
-            });
-        }
-        return true;
-    }
-
-    // load the model and initialize llama_context
-    // this may also be called to resume from sleeping state
-    bool load_model(common_params & params) {
+    bool load_model(common_params & params, bool is_resume) {
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
 
-        const bool is_resume = sleeping;
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
@@ -2069,23 +2048,10 @@ private:
         return true;
     }
 
-    // unlike load_model(), this is only called once during initialization
     bool init() {
         GGML_ASSERT(ctx_tgt   != nullptr);
         GGML_ASSERT(model_tgt != nullptr);
 
-        GGML_ASSERT(!sleeping);
-
-        // wiring up server queues
-        queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
-            return process_single_task(std::move(task), is_yielding);
-        });
-        queue_tasks.on_update_slots([this]() {
-            update_slots();
-        });
-        queue_tasks.on_sleeping_state([this](bool sleeping) {
-            handle_sleeping_state(sleeping);
-        });
 
         metrics.init();
 
@@ -6264,6 +6230,131 @@ private:
     }
 };
 
+struct server_context_impl {
+    friend struct server_context;
+
+public:
+    // per-model context set (multi-model support, Phase A): model, contexts,
+    // slots and the decode loop. Created once in the constructor so its queue
+    // stays addressable before load_model(); survives sleeping states
+    // (destroy() empties its contents, a reload refills it).
+    std::unique_ptr<server_model_set> ms;
+
+    // shared response bus: every model set posts results here; response readers
+    // (server_routes, CLI) consume from this single object
+    server_response queue_results;
+
+    // state change notifications (loading / sleeping), registered via set_state_callback
+    server_state_callback_t callback_state = [](server_state, json) -> void {};
+
+    // pass-throughs to the current model set for routes/meta consumers
+    bool has_cap_chat() const { return ms->has_cap_chat(); }
+    bool has_cap_tts() const { return ms->has_cap_tts(); }
+    int n_ctx_slot() const { return ms->n_ctx_slot(); }
+    const server_decision_context & decision() const { return ms->decision; }
+
+    // for metrics aggregation across model sets
+    server_metrics get_metrics() const { return ms->get_metrics(); }
+    void reset_metrics_bucket() { ms->reset_metrics_bucket(); }
+
+    llama_model * model_tgt() const { return ms->model_tgt; }
+    mtmd_context * mctx() const { return ms->mctx; }
+    const mtmd_helper_cap & mtmd_cap() const { return ms->mtmd_cap; }
+    const mtmd_helper_init_opt & init_opt() const { return ms->init_opt; }
+    const llama_vocab * vocab() const { return ms->vocab; }
+    const llama_tokens & asr_prompt() const { return ms->asr_prompt; }
+    bool is_enc_dec() const { return ms->is_enc_dec; }
+
+    // load the model and initialize llama_context (may resume from sleeping)
+    // returns true on success
+    bool load_model(common_params & params);
+
+    // terminate the task queue of the current model set (readers get an error)
+    void terminate() { ms->queue_tasks.terminate(); }
+
+    // get a new response reader, used by CLI application
+    server_response_reader get_response_reader() { return ms->get_response_reader(); }
+
+    // get server metadata (read-only), can only be called after load_model()
+    // not thread-safe, should only be used from the main thread
+    server_context_meta get_meta() const;
+
+    // Apply the Phase 1 close routing to a response reader (see create_response).
+    // A closed connection marks its tasks STOP in the slot table; the decode loop
+    // honors STOP rows at the next cycle boundary. Tasks the table does not track
+    // (still queued / never launched) fall back to the legacy CANCEL task, which
+    // also cleans up their queue entries. No-op when disabled via
+    // LLAMA_SERVER_TABLE_STOP=0 or before the table is built.
+    void apply_task_cancel_routing(server_response_reader & reader) {
+        ms->apply_task_cancel_routing(reader);
+    }
+
+    server_context_impl() :
+        ms(new server_model_set(queue_results, callback_state)) {
+        mtmd_helper_log_set(common_log_default_callback, nullptr);
+    }
+
+    ~server_context_impl() {
+        if (!sleeping) {
+            // destroy() is already called when entering sleeping state
+            // we don't call it again here to avoid double free
+            ms->destroy();
+        }
+    }
+
+private:
+    bool sleeping = false;
+
+    // parameters of the current model set, kept for wake-from-sleep reloads
+    common_params params_saved;
+
+    void handle_sleeping_state(bool new_state) {
+        GGML_ASSERT(sleeping != new_state);
+        if (new_state) {
+            if (callback_state) {
+                callback_state(SERVER_STATE_SLEEPING, {});
+                // note: for sleeping == false, event is emitted by load_model()
+            }
+            SRV_INF("%s", "server is entering sleeping state\n");
+            ms->destroy();
+        } else {
+            SRV_INF("%s", "server is exiting sleeping state\n");
+            if (!load_model(params_saved)) {
+                GGML_ABORT("failed to reload model after sleeping");
+            }
+        }
+        sleeping = new_state;
+    }
+};
+
+// shell-side load: owns the params snapshot and wires the task queue to the
+// set's loop once per fresh load (resumes reuse the existing wiring, exactly
+// as the old init()-only-once behavior required)
+bool server_context_impl::load_model(common_params & params) {
+    params_saved = params;
+
+    const bool is_resume = sleeping;
+    if (!ms->load_model(params, is_resume)) {
+        return false;
+    }
+
+    if (!is_resume) {
+        // wiring up server queues
+        ms->queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
+            return ms->process_single_task(std::move(task), is_yielding);
+        });
+        ms->queue_tasks.on_update_slots([this]() {
+            ms->update_slots();
+        });
+        ms->queue_tasks.on_sleeping_state([this](bool sleeping) {
+            handle_sleeping_state(sleeping);
+        });
+    }
+
+    return true;
+}
+
+
 //
 // server_context (public API)
 //
@@ -6276,27 +6367,27 @@ bool server_context::load_model(common_params & params) {
 }
 
 void server_context::start_loop() {
-    auto & params = impl->params_base;
+    auto & params = impl->ms->params_base;
     // Stream mode admission queue: cap the capacity waits so overload is reported to clients
     // (503 overloaded_error) instead of accumulating as unbounded waiting work. Non-stream
     // modes leave the queue unbounded (deferred_capacity_max stays -1).
     if (params.kv_cache_mode == COMMON_KV_CACHE_MODE_STREAM) {
-        impl->queue_tasks.set_deferred_capacity_max(params.stream_queue_max);
-        impl->queue_tasks.set_deferred_capacity_timeout_ms(params.stream_queue_timeout_ms);
-        impl->queue_tasks.on_defer_capacity_rejected_cb([this](server_task && task, const std::string & reason) {
-            impl->send_error(std::move(task), "stream overload: " + reason, ERROR_TYPE_SERVER_OVERLOADED);
+        impl->ms->queue_tasks.set_deferred_capacity_max(params.stream_queue_max);
+        impl->ms->queue_tasks.set_deferred_capacity_timeout_ms(params.stream_queue_timeout_ms);
+        impl->ms->queue_tasks.on_defer_capacity_rejected_cb([this](server_task && task, const std::string & reason) {
+            impl->ms->send_error(std::move(task), "stream overload: " + reason, ERROR_TYPE_SERVER_OVERLOADED);
         });
     }
-    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+    impl->ms->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }
 
 void server_context::terminate() {
-    impl->queue_tasks.terminate();
+    impl->ms->queue_tasks.terminate();
     impl->queue_results.terminate();
 }
 
 llama_context * server_context::get_llama_context() const {
-    return impl->ctx_tgt;
+    return impl->ms ? impl->ms->ctx_tgt : nullptr;
 }
 
 server_response_reader server_context::get_response_reader() {
@@ -6304,59 +6395,59 @@ server_response_reader server_context::get_response_reader() {
 }
 
 server_context_meta server_context::get_meta() const {
-    auto bos_id = llama_vocab_bos(impl->vocab);
-    auto eos_id = llama_vocab_eos(impl->vocab);
-    auto bos_token_str = bos_id != LLAMA_TOKEN_NULL ? common_token_to_piece(impl->ctx_tgt, bos_id, true) : "";
-    auto eos_token_str = eos_id != LLAMA_TOKEN_NULL ? common_token_to_piece(impl->ctx_tgt, eos_id, true) : "";
+    auto bos_id = llama_vocab_bos(impl->ms->vocab);
+    auto eos_id = llama_vocab_eos(impl->ms->vocab);
+    auto bos_token_str = bos_id != LLAMA_TOKEN_NULL ? common_token_to_piece(impl->ms->ctx_tgt, bos_id, true) : "";
+    auto eos_token_str = eos_id != LLAMA_TOKEN_NULL ? common_token_to_piece(impl->ms->ctx_tgt, eos_id, true) : "";
 
-    const char * ftype_name = llama_ftype_name(llama_model_ftype(impl->model_tgt));
+    const char * ftype_name = llama_ftype_name(llama_model_ftype(impl->ms->model_tgt));
 
     std::vector<std::string> tts_voices;
-    if (impl->mctx) {
-        for (int32_t i = 0; i < mtmd_gen_audio_get_info(impl->mctx).n_voices; i++) {
-            tts_voices.push_back(mtmd_gen_audio_voice_name(impl->mctx, i));
+    if (impl->ms->mctx) {
+        for (int32_t i = 0; i < mtmd_gen_audio_get_info(impl->ms->mctx).n_voices; i++) {
+            tts_voices.push_back(mtmd_gen_audio_voice_name(impl->ms->mctx, i));
         }
     }
 
     return server_context_meta {
         /* build_info              */ std::string(llama_build_info()),
-        /* model_name              */ impl->model_name,
-        /* model_aliases           */ impl->model_aliases,
-        /* model_tags              */ impl->model_tags,
-        /* model_path              */ impl->params_base.model.path,
-        /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
-        /* has_mtmd                */ impl->mctx != nullptr,
-        /* has_inp_image           */ impl->chat_params.allow_image,
-        /* has_inp_audio           */ impl->chat_params.allow_audio,
-        /* has_inp_video           */ impl->chat_params.allow_video,
+        /* model_name              */ impl->ms->model_name,
+        /* model_aliases           */ impl->ms->model_aliases,
+        /* model_tags              */ impl->ms->model_tags,
+        /* model_path              */ impl->ms->params_base.model.path,
+        /* model_output_modalities */ server_model_output_modalities(impl->ms->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
+        /* has_mtmd                */ impl->ms->mctx != nullptr,
+        /* has_inp_image           */ impl->ms->chat_params.allow_image,
+        /* has_inp_audio           */ impl->ms->chat_params.allow_audio,
+        /* has_inp_video           */ impl->ms->chat_params.allow_video,
         /* has_cap_chat            */ impl->has_cap_chat(),
         /* has_cap_tts             */ impl->has_cap_tts(),
-        /* has_audio_stream        */ impl->mtmd_cap.audio_stream,
+        /* has_audio_stream        */ impl->ms->mtmd_cap.audio_stream,
         /* tts_voices              */ std::move(tts_voices),
-        /* json_ui_settings        */ impl->json_ui_settings,
+        /* json_ui_settings        */ impl->ms->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
-        /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
+        /* pooling_type            */ llama_pooling_type(impl->ms->ctx_tgt),
 
-        /* chat_params             */ impl->chat_params,
-        /* chat_template_caps      */ common_chat_templates_get_caps(impl->chat_params.tmpls.get()),
+        /* chat_params             */ impl->ms->chat_params,
+        /* chat_template_caps      */ common_chat_templates_get_caps(impl->ms->chat_params.tmpls.get()),
 
         /* bos_token_str           */ bos_token_str,
         /* eos_token_str           */ eos_token_str,
-        /* fim_pre_token           */ llama_vocab_fim_pre(impl->vocab),
-        /* fim_sub_token           */ llama_vocab_fim_suf(impl->vocab),
-        /* fim_mid_token           */ llama_vocab_fim_mid(impl->vocab),
-        /* fim_pad_token           */ llama_vocab_fim_pad(impl->vocab),
-        /* fim_rep_token           */ llama_vocab_fim_rep(impl->vocab),
-        /* fim_sep_token           */ llama_vocab_fim_sep(impl->vocab),
+        /* fim_pre_token           */ llama_vocab_fim_pre(impl->ms->vocab),
+        /* fim_sub_token           */ llama_vocab_fim_suf(impl->ms->vocab),
+        /* fim_mid_token           */ llama_vocab_fim_mid(impl->ms->vocab),
+        /* fim_pad_token           */ llama_vocab_fim_pad(impl->ms->vocab),
+        /* fim_rep_token           */ llama_vocab_fim_rep(impl->ms->vocab),
+        /* fim_sep_token           */ llama_vocab_fim_sep(impl->ms->vocab),
 
-        /* logit_bias_eog          */ impl->params_base.sampling.logit_bias_eog,
+        /* logit_bias_eog          */ impl->ms->params_base.sampling.logit_bias_eog,
 
-        /* model_vocab_type        */ llama_vocab_type(impl->vocab),
-        /* model_vocab_n_tokens    */ llama_vocab_n_tokens(impl->vocab),
-        /* model_n_ctx_train       */ llama_model_n_ctx_train(impl->model_tgt),
-        /* model_n_embd_inp        */ llama_model_n_embd(impl->model_tgt),
-        /* model_n_params          */ llama_model_n_params(impl->model_tgt),
-        /* model_size              */ llama_model_size(impl->model_tgt),
+        /* model_vocab_type        */ llama_vocab_type(impl->ms->vocab),
+        /* model_vocab_n_tokens    */ llama_vocab_n_tokens(impl->ms->vocab),
+        /* model_n_ctx_train       */ llama_model_n_ctx_train(impl->ms->model_tgt),
+        /* model_n_embd_inp        */ llama_model_n_embd(impl->ms->model_tgt),
+        /* model_n_params          */ llama_model_n_params(impl->ms->model_tgt),
+        /* model_size              */ llama_model_size(impl->ms->model_tgt),
         /* model_ftype             */ ftype_name,
     };
 }
@@ -6403,7 +6494,7 @@ void server_context::set_state_callback(server_state_callback_t callback) {
 }
 
 void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder) {
-    impl->init_opt.video_params.decoder = decoder;
+    impl->ms->init_opt.video_params.decoder = decoder;
 }
 
 //
@@ -6453,15 +6544,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (ctx_server.mctx != nullptr && chat_session.has_template()) {
+        if (ctx_server.mctx() != nullptr && chat_session.has_template()) {
             // chat path, only the media markers from the chat template are replaced by files
-            inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt));
-        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+            inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx(), chat_session, files, ctx_server.init_opt()));
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx() != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            inputs.push_back(process_mtmd_prompt(ctx_server.mctx(), prompt.get<std::string>(), files, ctx_server.init_opt()));
         } else {
             // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+            inputs = tokenize_input_prompts(ctx_server.vocab(), ctx_server.mctx(), prompt, true, true, ctx_server.init_opt());
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
@@ -6469,7 +6560,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         for (size_t i = 0; i < inputs.size(); i++) {
             // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
             // TODO: one task per media chunk, then join the transcripts
-            if (ctx_server.is_enc_dec && inputs[i].n_media() > 1) {
+            if (ctx_server.is_enc_dec() && inputs[i].n_media() > 1) {
                 throw std::invalid_argument("this encoder-decoder model takes a single media chunk, the audio may be too long");
             }
 
@@ -6479,7 +6570,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.tokens = std::move(inputs[i]);
             task.params = server_schema::eval_llama_cmpl_schema(
-                    ctx_server.vocab,
+                    ctx_server.vocab(),
                     params,
                     meta->logit_bias_eog,
                     data);
@@ -6716,7 +6807,7 @@ std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass
 server_routes::server_routes(const common_params & params, server_context & ctx_server)
         : params(params),
           ctx_server(*ctx_server.impl),
-          queue_tasks(ctx_server.impl->queue_tasks),
+          queue_tasks(ctx_server.impl->ms->queue_tasks),
           queue_results(ctx_server.impl->queue_results) {
     init_routes();
 
@@ -7047,13 +7138,13 @@ void server_routes::init_routes() {
         auto res = create_response();
         // check model compatibility
         std::string err;
-        if (llama_vocab_fim_pre(ctx_server.vocab) == LLAMA_TOKEN_NULL) {
+        if (llama_vocab_fim_pre(ctx_server.vocab()) == LLAMA_TOKEN_NULL) {
             err += "prefix token is missing. ";
         }
-        if (llama_vocab_fim_suf(ctx_server.vocab) == LLAMA_TOKEN_NULL) {
+        if (llama_vocab_fim_suf(ctx_server.vocab()) == LLAMA_TOKEN_NULL) {
             err += "suffix token is missing. ";
         }
-        if (llama_vocab_fim_mid(ctx_server.vocab) == LLAMA_TOKEN_NULL) {
+        if (llama_vocab_fim_mid(ctx_server.vocab()) == LLAMA_TOKEN_NULL) {
             err += "middle token is missing. ";
         }
         if (!err.empty()) {
@@ -7098,10 +7189,10 @@ void server_routes::init_routes() {
         data["input_extra"] = input_extra; // default to empty array if it's not exist
 
         std::string prompt = json_value(data, "prompt", std::string());
-        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, false, true, ctx_server.init_opt);
+        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab(), ctx_server.mctx(), prompt, false, true, ctx_server.init_opt());
         SRV_DBG("creating infill tasks, n_prompts = %d\n", (int) tokenized_prompts.size());
         data["prompt"] = format_prompt_infill(
-            ctx_server.vocab,
+            ctx_server.vocab(),
             data.at("input_prefix"),
             data.at("input_suffix"),
             data.at("input_extra"),
@@ -7151,7 +7242,7 @@ void server_routes::init_routes() {
         json body = json::parse(req.body);
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
-            ctx_server.vocab,
+            ctx_server.vocab(),
             body,
             meta->chat_params,
             files,
@@ -7214,7 +7305,7 @@ void server_routes::init_routes() {
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
-            ctx_server.vocab,
+            ctx_server.vocab(),
             body,
             meta->chat_params,
             files,
@@ -7250,7 +7341,7 @@ void server_routes::init_routes() {
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
-            ctx_server.vocab,
+            ctx_server.vocab(),
             body,
             meta->chat_params,
             files,
@@ -7290,9 +7381,9 @@ void server_routes::init_routes() {
 
         // models that answer after the audio hold a conversation, see server-realtime.h
         // live transcription: Voxtral Realtime (no chat), or an "asr" model in a session opened with ?intent=transcription
-        const bool live_asr = !ctx_server.asr_prompt.empty() && req.get_param("intent") == "transcription";
-        if (ctx_server.mtmd_cap.audio_duplex || (ctx_server.mtmd_cap.audio_stream && ctx_server.mtmd_cap.chat && !live_asr)) {
-            server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
+        const bool live_asr = !ctx_server.asr_prompt().empty() && req.get_param("intent") == "transcription";
+        if (ctx_server.mtmd_cap().audio_duplex || (ctx_server.mtmd_cap().audio_stream && ctx_server.mtmd_cap().chat && !live_asr)) {
+            server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx(), ctx_server.mtmd_cap(), ctx_server.vocab()}, conn);
             return;
         }
 
@@ -7303,7 +7394,7 @@ void server_routes::init_routes() {
         }
 
         const std::string session_id = "sess_" + random_string();
-        const int model_rate = mtmd_get_audio_sample_rate(ctx_server.mctx);
+        const int model_rate = mtmd_get_audio_sample_rate(ctx_server.mctx());
         json session_config = json {
             {"id",     session_id},
             {"object", "realtime.transcription_session"},
@@ -7514,7 +7605,7 @@ void server_routes::init_routes() {
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
-            ctx_server.vocab,
+            ctx_server.vocab(),
             body,
             meta->chat_params,
             files,
@@ -7539,7 +7630,7 @@ void server_routes::init_routes() {
         common_chat_session session;   // dummy, unused
         json body = json::parse(req.body);
         json data = oaicompat_chat_params_parse(
-            ctx_server.vocab,
+            ctx_server.vocab(),
             body,
             meta->chat_params,
             files,
@@ -7569,11 +7660,11 @@ void server_routes::init_routes() {
             const bool parse_special = json_value(body, "parse_special", true);
             const bool with_pieces = json_value(body, "with_pieces", false);
 
-            llama_tokens tokens = tokenize_mixed(ctx_server.vocab, body.at("content"), add_special, parse_special);
+            llama_tokens tokens = tokenize_mixed(ctx_server.vocab(), body.at("content"), add_special, parse_special);
 
             if (with_pieces) {
                 for (const auto& token : tokens) {
-                    std::string piece = common_token_to_piece(ctx_server.vocab, token);
+                    std::string piece = common_token_to_piece(ctx_server.vocab(), token);
                     json piece_json;
 
                     // Check if the piece is valid UTF-8
@@ -7608,7 +7699,7 @@ void server_routes::init_routes() {
         std::string content;
         if (body.count("tokens") != 0) {
             const llama_tokens tokens = body.at("tokens").get<llama_tokens>();
-            content = tokens_to_str(ctx_server.vocab, tokens);
+            content = tokens_to_str(ctx_server.vocab(), tokens);
         }
 
         res->ok(json{{"content", std::move(content)}});
@@ -7640,7 +7731,7 @@ void server_routes::init_routes() {
 
     this->post_systemone = [this](const server_http_req & req) {
         auto res = create_response();
-        const auto & decision = ctx_server.decision;
+        const auto & decision = ctx_server.decision();
         if (decision.type == COMMON_DECISION_TYPE_NONE) {
             res->error(format_error_response("This model is not a decision model", ERROR_TYPE_NOT_SUPPORTED));
             return res;
@@ -7665,14 +7756,14 @@ void server_routes::init_routes() {
             if (decision.is_joint()) {
                 server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                 task.id = rd.get_new_id();
-                decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
+                decision.fill_task_joint(state, questions, files, ctx_server.mctx(), ctx_server.init_opt(), task);
                 tasks.push_back(std::move(task));
             } else if (set_size > 0) {
                 for (size_t i = 0; i < questions.size(); i += set_size) {
                     const std::vector<server_decision_question> set(questions.begin() + i, questions.begin() + std::min(questions.size(), i + set_size));
                     server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                     task.id = rd.get_new_id();
-                    decision.fill_task_set(state, set, files, ctx_server.mctx, ctx_server.init_opt, task);
+                    decision.fill_task_set(state, set, files, ctx_server.mctx(), ctx_server.init_opt(), task);
                     tasks.push_back(std::move(task));
                 }
             } else {
@@ -7680,7 +7771,7 @@ void server_routes::init_routes() {
                     for (size_t variant = 0; variant < decision.n_variants(question); variant++) {
                         server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                         task.id = rd.get_new_id();
-                        decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        decision.fill_task(state, questions, question, variant, files, ctx_server.mctx(), ctx_server.init_opt(), task);
                         tasks.push_back(std::move(task));
                     }
                 }
@@ -7942,9 +8033,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     // same shapes as tokenize_input_prompts(), plus OAI content: { "content": [ { "type": "text"|"image_url"|"input_audio"|"input_video", ... } ] }
     auto tokenize_entry = [&](const json & p) {
         if (p.is_object() && p.contains("content")) {
-            return tokenize_oai_content_array(ctx_server.vocab, ctx_server.mctx, meta->chat_params, p.at("content"), true, true, ctx_server.init_opt);
+            return tokenize_oai_content_array(ctx_server.vocab(), ctx_server.mctx(), meta->chat_params, p.at("content"), true, true, ctx_server.init_opt());
         }
-        return tokenize_input_subprompt(ctx_server.vocab, ctx_server.mctx, p, true, true, ctx_server.init_opt);
+        return tokenize_input_subprompt(ctx_server.vocab(), ctx_server.mctx(), p, true, true, ctx_server.init_opt());
     };
 
     // dispatch to the appropriate tokenizer based on the shape of the input
@@ -8131,7 +8222,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
         std::vector<server_task> tasks;
         tasks.reserve(documents.size());
         for (size_t i = 0; i < documents.size(); i++) {
-            auto tmp = format_prompt_rerank(ctx_server.model_tgt, ctx_server.vocab, ctx_server.mctx, query_str, documents[i], query_files, document_files[i], ctx_server.init_opt);
+            auto tmp = format_prompt_rerank(ctx_server.model_tgt(), ctx_server.vocab(), ctx_server.mctx(), query_str, documents[i], query_files, document_files[i], ctx_server.init_opt());
             server_task task = server_task(SERVER_TASK_TYPE_RERANK);
             task.id     = rd.get_new_id();
             task.tokens = std::move(tmp);
@@ -8178,7 +8269,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         return res;
     }
 
-    const auto info = mtmd_gen_audio_get_info(ctx_server.mctx);
+    const auto info = mtmd_gen_audio_get_info(ctx_server.mctx());
 
     std::string prompt = json_value(body, "input", json_value(body, "prompt", std::string()));
     if (prompt.empty()) {
@@ -8201,13 +8292,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
     const bool raw_prompt        = json_value(body, "raw_prompt", false);
     const auto g2p = [this](const std::string & word) {
         char buf[512];
-        return mtmd_gen_audio_g2p(ctx_server.mctx, word.c_str(), buf, sizeof(buf)) > 0 ? std::string(buf) : std::string();
+        return mtmd_gen_audio_g2p(ctx_server.mctx(), word.c_str(), buf, sizeof(buf)) > 0 ? std::string(buf) : std::string();
     };
     const std::string tts_prompt = raw_prompt ? std::string() : common_chat_get_tts_prompt(meta->chat_params.tmpls.get(), prompt, lang, voice, g2p);
     // a model with predefined voices only speaks with one of them
     mtmd::bitmap_ptr voice_ref;
     if (!voice.empty() && info.n_voices > 0) {
-        voice_ref.reset(mtmd_gen_audio_get_voice(ctx_server.mctx, voice.c_str()));
+        voice_ref.reset(mtmd_gen_audio_get_voice(ctx_server.mctx(), voice.c_str()));
         if (!voice_ref) {
             res->error(format_error_response("unknown voice \"" + voice + "\", see \"voices\" in GET /props", ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -8261,11 +8352,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
             res->error(format_error_response("\"voice\" and \"speaker_ref\" cannot be used together", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (!mtmd_support_audio(ctx_server.mctx)) {
+        if (!mtmd_support_audio(ctx_server.mctx())) {
             res->error(format_error_response("this model has no voice encoder, \"speaker_ref\" cannot be used", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        auto wrapper = mtmd_helper_bitmap_init_from_buf(ctx_server.mctx, speaker_ref_data, speaker_ref_len, false, ctx_server.init_opt);
+        auto wrapper = mtmd_helper_bitmap_init_from_buf(ctx_server.mctx(), speaker_ref_data, speaker_ref_len, false, ctx_server.init_opt());
         if (!wrapper.bitmap) {
             res->error(format_error_response("failed to decode \"speaker_ref\"", ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -8275,9 +8366,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         task.tts_inp.set_speaker_ref(std::move(voice_ref));
     } else if (info.n_voices > 0) {
         // without a voice prompt the model produces near silence: the first voice is the default
-        const char * first = mtmd_gen_audio_voice_name(ctx_server.mctx, 0);
+        const char * first = mtmd_gen_audio_voice_name(ctx_server.mctx(), 0);
         SRV_WRN("no voice given, speaking with \"%s\"\n", first);
-        task.tts_inp.set_speaker_ref(mtmd::bitmap_ptr(mtmd_gen_audio_get_voice(ctx_server.mctx, first)));
+        task.tts_inp.set_speaker_ref(mtmd::bitmap_ptr(mtmd_gen_audio_get_voice(ctx_server.mctx(), first)));
     } else {
         SRV_WRN("%s", "no speaker reference provided, the model may behave randomly\n");
     }
@@ -8393,7 +8484,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
 
     common_chat_session session;
     json body_parsed = oaicompat_chat_params_parse(
-            ctx_server.vocab,
+            ctx_server.vocab(),
             body,
             meta->chat_params,
             files,
@@ -8403,10 +8494,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
 
     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
     size_t n_tokens;
-    if (ctx_server.mctx != nullptr) {
-        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
+    if (ctx_server.mctx() != nullptr) {
+        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx(), session, files, ctx_server.init_opt(), true).size();
     } else {
-        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
+        n_tokens = tokenize_mixed(ctx_server.vocab(), prompt, true, true).size();
     }
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
