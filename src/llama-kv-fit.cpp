@@ -949,14 +949,14 @@ static bool kvfit_verify_plan(const char * path,
 
     // MTP draft decode when present
     if (ctx_mtp && decoded > 0) {
-        const int32_t n_embd = llama_model_n_embd(model);
-        float * state = (float *)calloc((size_t)n_embd, sizeof(float));
+        const int32_t n_embd_state = llama_model_n_embd_out(model); // MTP state width = n_embd_out (hidden chunks: hc x n_embd)
+        float * state = (float *)calloc((size_t)n_embd_state, sizeof(float));
 
         struct llama_batch_ext * mb = llama_batch_ext_init(ctx_mtp);
         const int32_t idx = llama_batch_ext_add_token(mb, 0, prompt_tokens.back());
         const llama_pos pos = (llama_pos)prompt_tokens.size();
         llama_batch_ext_set_pos(mb, idx, &pos);
-        struct llama_embd embd_state = { state, 1, (size_t)n_embd };
+        struct llama_embd embd_state = { state, 1, (size_t)n_embd_state };
         llama_batch_ext_set_embd_state(mb, idx, embd_state);
         llama_batch_ext_set_output_logits(mb, idx, true);
 
@@ -1311,16 +1311,16 @@ static bool kvfit_measure(const char * path,
             // prompt: uploads every kernel an MTP deployment will launch.
             // The nextn graph requires a hidden-state embedding on every
             // ubatch entry (llama-graph.cpp llm_graph_input_embd_h::set_input):
-            // ext-batch path with a zeroed state row at model n_embd width —
+            // ext-batch path with a zeroed state row at n_embd_out width —
             // allocation behavior is what the measurement validates, not numerics.
-            const int32_t n_embd = llama_model_n_embd(model);
-            float * state = (float *)calloc((size_t)n_embd, sizeof(float));
+            const int32_t n_embd_state = llama_model_n_embd_out(model); // MTP state width = n_embd_out (hidden chunks: hc x n_embd)
+            float * state = (float *)calloc((size_t)n_embd_state, sizeof(float));
 
             struct llama_batch_ext * mb = llama_batch_ext_init(ctx_mtp);
             const int32_t idx = llama_batch_ext_add_token(mb, 0, prompt_tokens.back());
             const llama_pos pos = (llama_pos)prompt_tokens.size();
             llama_batch_ext_set_pos(mb, idx, &pos);
-            struct llama_embd embd_state = { state, 1, (size_t)n_embd };
+            struct llama_embd embd_state = { state, 1, (size_t)n_embd_state };
             llama_batch_ext_set_embd_state(mb, idx, embd_state);
             llama_batch_ext_set_output_logits(mb, idx, true);
 
