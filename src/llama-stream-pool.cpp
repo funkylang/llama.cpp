@@ -358,9 +358,14 @@ bool llama_stream_pool_buffer::stage_resize(uint32_t cells) {
         return true;  // exact match — nothing to stage; caller checks has_staged()
     }
     const size_t nbytes = size_t(needed) * config_.bytes_per_cell;
+    LLAMA_LOG_WARN("[KV-STAGE-RESIZE] device=%s: staging %llu bytes (cells %u -> %llu)\n",
+                   ggml_backend_buft_name(buft_),
+                   (unsigned long long)nbytes, cells_allocated_, (unsigned long long)needed);
 
     ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft_, nbytes);
     if (!new_buf) {
+        LLAMA_LOG_ERROR("[KV-STAGE-RESIZE-FAIL] device=%s: FAILED to alloc %llu bytes\n",
+                        ggml_backend_buft_name(buft_), (unsigned long long)nbytes);
         return false;
     }
     staged_buf_   = new_buf;

@@ -1288,6 +1288,7 @@ uint32_t llama_kv_cache::get_size() const {
 // Uses resize_kv's exact math, so passing this gate always means a reallocation.
 bool llama_kv_cache::kv_grow_if_needed(uint32_t n_cells) {
     if (!uses_external_buffers()) {
+        LLAMA_LOG_ERROR("resize_kv: kv_grow_if_needed: !uses_external_buffers() for n_cells=%u\n", n_cells);
         return false;
     }
 
@@ -1295,11 +1296,17 @@ bool llama_kv_cache::kv_grow_if_needed(uint32_t n_cells) {
     const uint32_t current = kv_alloc_->cells_allocated() / 8192;  // chunks allocated
 
     if (target > current) {
+        LLAMA_LOG_WARN("resize_kv: kv_grow_if_needed: target=%u > current=%u chunks (n_cells=%u), growing\n",
+                       target, current, n_cells);
         return resize_kv(n_cells);   // grow
     }
     if (current - target >= 2) {
+        LLAMA_LOG_WARN("resize_kv: kv_grow_if_needed: current=%u - target=%u >= 2 chunks (n_cells=%u), shrinking\n",
+                       current, target, n_cells);
         return resize_kv(n_cells);   // shrink
     }
+    LLAMA_LOG_WARN("resize_kv: kv_grow_if_needed: target=%u <= current=%u chunks (n_cells=%u), okay\n",
+                   target, current, n_cells);
     return true;                      // okay — capacity fits, no reallocation
 }
 
