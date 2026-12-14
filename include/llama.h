@@ -621,6 +621,12 @@ extern "C" {
     // The memory must be freed with llama_memory_free when no longer needed.
     LLAMA_API llama_memory_t     llama_memory_create_with_alloc(const struct llama_context * ctx, void * external_allocator);
 
+    // Same as llama_memory_create_with_alloc but also backs the indexer cache (Qwen4 etc.)
+    // with a separate external allocator to avoid buffer overlap with the main KV pool.
+    // Pass nullptr for idx_allocator if this model has no indexer cache or you don't want
+    // a separate pool (it will fall back to internal allocation).
+    LLAMA_API llama_memory_t     llama_memory_create_with_allocs(const struct llama_context * ctx, void * external_allocator, void * idx_allocator);
+
     // Free a memory object created with llama_memory_create_with_alloc (or any other
     // standalone memory not owned by a context). The external allocator that backed the
     // memory's KV buffers is NOT freed here; it must be released separately by the caller.
@@ -656,6 +662,10 @@ extern "C" {
     // Free with llama_kv_allocator_free(). Opaque handle: pass to
     // llama_memory_create_with_alloc as external_allocator.
     LLAMA_API void *             llama_context_create_kv_allocator(const struct llama_context * ctx, uint32_t initial_cells);
+    // Same as llama_context_create_kv_allocator but for the INDEXER cache in hybrid_idx models
+    // (Qwen4 etc.). Returns nullptr if this context's model has no indexer cache or sizing fails.
+    // Must be freed with llama_kv_allocator_free().
+    LLAMA_API void *             llama_context_create_kv_allocator_idx(const struct llama_context * ctx, uint32_t initial_cells);
     // Free an allocator created by llama_context_create_kv_allocator. Must be called after all
     // memories that use it have been freed (their KV tensors point into the allocator's buffers).
     LLAMA_API void               llama_kv_allocator_free(void * alloc);

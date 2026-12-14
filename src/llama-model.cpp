@@ -3460,6 +3460,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 // (ms_backing_init probe), so MTP/draft secondary memories match their allocator
                 // exactly and get per-slot relocation (kv_pure_move) like main.
                 llama_stream_pool_allocator * kv_alloc = params.kv_alloc;
+                // Separate allocator for the indexer cache in hybrid_idx models (Qwen4 etc.),
+                // preventing buffer overlap with mem_attn's pool.
+                llama_stream_pool_allocator * kv_alloc_idx = params.kv_alloc_idx;
 
                 if (llm_arch_is_recurrent(arch)) {
                     res = new llama_memory_recurrent(
@@ -3572,7 +3575,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx),
-                            /* kv_alloc          */ kv_alloc);
+                            /* kv_alloc          */ kv_alloc,
+                            /* kv_alloc_idx      */ kv_alloc_idx);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

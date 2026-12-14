@@ -10,6 +10,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h" // [UBATCH-TRACE] fork: read n_kv through hybrid memory contexts
+#include "llama-memory-hybrid-idx.h"  // fork stream: dynamic_cast for idx bytes/cell capture
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -589,6 +590,19 @@ llama_context::llama_context(
                     }
                     kv_bytes_per_cell[buft] = bytes / kv_cells;
                 }
+
+                // hybrid_idx models: capture the indexer bytes-per-cell separately so that
+                // stream_pool_ensure_slot_backing can build a dedicated allocator for mem_idx
+                // (avoids buffer overlap with mem_attn and lets resize_kv run in lockstep).
+                if (auto * mem_hidx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                    if (const auto * mem_idx = mem_hidx->get_mem_idx()) {
+                        for (const auto & [buft, bytes] : mem_idx->memory_breakdown()) {
+                            if (bytes > 0) {
+                                kv_idx_bytes_per_cell[buft] = bytes / kv_cells;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1127,7 +1141,7 @@ void llama_context::release_active_memory() {
 // context's own memory, but whose KV buffers come from the given external allocator.
 // Mirrors the constructor's params_mem construction (reading KV config from init_params)
 // so a secondary memory can be swapped in as the active memory via set_active_memory().
-llama_memory_t llama_context::create_secondary_memory(void * external_allocator) const {
+llama_memory_t llama_context::create_secondary_memory(void * external_allocator, void * idx_allocator) const {
     if (!external_allocator) {
         return nullptr;
     }
@@ -1160,6 +1174,12 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator)
         /*.n_kv_cache =*/ 0,
     };
     params_mem.kv_alloc = alloc;
+
+    // If an idx allocator is provided (Qwen4/hybrid_idx stream mode), pass it through so that
+    // mem_idx can use a separate external pool instead of its own static allocation.
+    if (idx_allocator) {
+        params_mem.kv_alloc_idx = static_cast<llama_stream_pool_allocator *>(idx_allocator);
+    }
 
     auto * mem_i = model.create_memory(params_mem, cp);
     return reinterpret_cast<llama_memory_t>(mem_i);
@@ -1211,6 +1231,52 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
     }
 
     for (const auto & [buft, bytes_per_cell] : kv_bytes_per_cell) {
+        if (bytes_per_cell == 0) {
+            continue;
+        }
+        llama_stream_pool_device_config cfg;
+        cfg.bytes_per_cell = bytes_per_cell;
+        cfg.initial_cells  = cells_to_use;
+        cfg.backend        = buft_to_backend.count(buft) ? buft_to_backend[buft] : nullptr;
+        configs[buft]      = cfg;
+    }
+
+    return configs;
+}
+
+std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config>
+llama_context::kv_alloc_configs_idx(uint32_t initial_cells) const {
+    std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config> configs;
+
+    // Same cell accounting as kv_alloc_configs: the idx pool must fit exactly
+    // as many cells as the attention pool does (resize_kv keeps them in lockstep).
+    const uint64_t kv_cells = cparams.kv_unified ?
+        (init_params.n_kv_cache > 0 ? GGML_PAD(init_params.n_kv_cache, 256u) : cparams.n_ctx_seq) :
+        uint64_t(cparams.n_seq_max) * cparams.n_ctx_seq;
+
+    const uint32_t cells_to_use = (initial_cells == 0) ? (uint32_t)kv_cells : initial_cells;
+
+    if (kv_cells == 0 || cells_to_use == 0) {
+        return configs;
+    }
+
+    // Resolve backends from the scheduler (same mechanism as kv_alloc_configs).
+    std::map<ggml_backend_buffer_type_t, ggml_backend_t> buft_to_backend;
+    if (auto * sched = get_sched()) {
+        const int n_backends = ggml_backend_sched_get_n_backends(sched);
+        for (int i = 0; i < n_backends; ++i) {
+            ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+            if (!b) {
+                continue;
+            }
+            ggml_backend_buffer_type_t bt = ggml_backend_sched_get_buffer_type(sched, b);
+            if (bt && !buft_to_backend.count(bt)) {
+                buft_to_backend[bt] = b;
+            }
+        }
+    }
+
+    for (const auto & [buft, bytes_per_cell] : kv_idx_bytes_per_cell) {
         if (bytes_per_cell == 0) {
             continue;
         }
@@ -5382,6 +5448,17 @@ llama_memory_t llama_memory_create_with_alloc(const llama_context * ctx, void * 
     return reinterpret_cast<llama_memory_t>(mem_i);
 }
 
+// fork stream: same as llama_memory_create_with_alloc but also passes through the idx allocator
+// for hybrid_idx models (Qwen4 etc.) so that mem_idx can use a separate external pool.
+llama_memory_t llama_memory_create_with_allocs(const llama_context * ctx, void * external_allocator, void * idx_allocator) {
+    if (!ctx || !external_allocator) {
+        return nullptr;
+    }
+
+    auto * mem_i = ctx->create_secondary_memory(external_allocator, idx_allocator);
+    return reinterpret_cast<llama_memory_t>(mem_i);
+}
+
 void llama_memory_free(llama_memory_t mem) {
     if (!mem) {
         return;
@@ -5454,6 +5531,31 @@ void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t ini
         return nullptr;
     }
 
+    return static_cast<void *>(alloc);
+}
+
+// fork stream: create a separate stream pool allocator for the indexer cache (Qwen4 etc.).
+// Uses kv_alloc_configs_idx() which reads the idx-only bytes-per-cell map captured in the
+// context constructor. Returns nullptr if this model has no indexer cache (map is empty).
+void * llama_context_create_kv_allocator_idx(const llama_context * ctx, uint32_t initial_cells) {
+    if (!ctx) {
+        return nullptr;
+    }
+
+    auto configs = ctx->kv_alloc_configs_idx(initial_cells);
+    if (configs.empty()) {
+        // Model has no indexer cache — nothing to allocate.
+        LLAMA_LOG_INFO("%s: no indexer bytes-per-cell captured; returning nullptr\\n", __func__);
+        return nullptr;
+    }
+
+    auto * alloc = new llama_stream_pool_allocator(configs);
+    if (!alloc->alloc_initial()) {
+        delete alloc;
+        return nullptr;
+    }
+
+    LLAMA_LOG_INFO("%s: idx allocator created (initial_cells=%u)\\n", __func__, initial_cells);
     return static_cast<void *>(alloc);
 }
 

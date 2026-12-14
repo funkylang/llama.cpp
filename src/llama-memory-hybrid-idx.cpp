@@ -40,8 +40,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
-                           /* fork stream: external allocator for the attention part only */
-       class llama_stream_pool_allocator * kv_alloc) :
+                           // fork stream: external allocator for the attention part only
+       class llama_stream_pool_allocator * kv_alloc,
+       // Separate allocator for the indexer cache (Qwen4 etc.) to avoid buffer overlap with mem_attn
+       class llama_stream_pool_allocator * kv_alloc_idx) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -61,18 +63,19 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // K-shift must not rotate them while the stream copies in the same update still apply
         hparams_idx.rope_type = LLAMA_ROPE_TYPE_NONE;
 
-        // fool llama_kv_cache into thinking this is a MLA cache, so it won't cache V tensors
+        // fool llama_kv_cache into thinking this is an MLA cache, so it won't cache V tensors
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         // Separate allocator: sharing the pool with mem_attn causes resize_kv to invalidate
-        // the indexer's tensor pointers when the attention cache grows/shrinks
+        // the indexer's tensor pointers when the attention cache grows/shrinks.
+        // When kv_alloc_idx is nullptr (non-stream mode), fall back to internal allocation.
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", true, nullptr);
+            nullptr, filter_idx, nullptr, nullptr, "idx_", true, kv_alloc_idx);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {

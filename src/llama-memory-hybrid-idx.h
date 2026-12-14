@@ -41,8 +41,10 @@ public:
     const layer_filter_cb & filter_recr,
                            /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
-                           /* fork stream: external allocator for the attention part only */
-       class llama_stream_pool_allocator * kv_alloc = nullptr);
+                           // fork stream: external allocator for the attention part only
+                                  class llama_stream_pool_allocator * kv_alloc = nullptr,
+                                  // Separate allocator for the indexer cache (Qwen4 etc.) to avoid buffer overlap with mem_attn
+                                  class llama_stream_pool_allocator * kv_alloc_idx = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

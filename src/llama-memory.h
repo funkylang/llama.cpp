@@ -39,6 +39,10 @@ struct llama_memory_params {
 
     // optional external allocator for stream mode - when set, KV buffers are allocated by this allocator instead of internally
     llama_stream_pool_allocator * kv_alloc = nullptr;
+
+    // second external allocator for the indexer cache in hybrid_idx models (Qwen4 etc.) - 
+    // when set, the indexer KV uses its own separate pool to avoid buffer overlap with main KV
+    llama_stream_pool_allocator * kv_alloc_idx = nullptr;
 };
 
 // the tensor contexts and backend buffers of a memory instance

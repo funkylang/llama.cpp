@@ -82,6 +82,10 @@ struct stream_mode_state {
     std::vector<std::unique_ptr<llama_stream_pool_allocator>> allocators_dft;
     std::vector<llama_memory_t> slot_memories_dft;
 
+    // Separate allocator for the indexer cache (Qwen4 etc.) to avoid buffer overlap with main KV.
+    // Created and managed alongside the main allocators for stream mode.
+    std::vector<std::unique_ptr<llama_stream_pool_allocator>> allocators_idx;
+
     // Current active slot index (for tracking which memory is bound)
     int32_t active_slot = -1;
 
@@ -128,16 +132,35 @@ static bool stream_pool_ensure_slot_backing(
 
         sp.allocators[i_slot].reset(static_cast<llama_stream_pool_allocator *>(handle));
 
-        sp.slot_memories[i_slot] = llama_memory_create_with_alloc(ctx_tgt, sp.allocators[i_slot].get());
+        // Create a separate idx allocator for Qwen4/hybrid_idx models if needed.
+        // Returns nullptr if this model has no indexer cache (non-Qwen4).
+        void * idx_handle = llama_context_create_kv_allocator_idx(ctx_tgt, n_cells);
+        sp.allocators_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(idx_handle));
+
+        if (sp.allocators_idx[i_slot]) {
+            // Use the two-allocator variant for hybrid_idx models.
+            sp.slot_memories[i_slot] = llama_memory_create_with_allocs(
+                ctx_tgt, sp.allocators[i_slot].get(), sp.allocators_idx[i_slot].get());
+
+            SRV_INF("stream: slot %d main+idx backing created lazily (%u cells, ~%.0f MiB total)\n",
+                    i_slot, sp.allocators[i_slot]->cells_allocated(),
+                    (double)(sp.allocators[i_slot]->total_bytes() + sp.allocators_idx[i_slot]->total_bytes()) / (1024.0 * 1024.0));
+        } else {
+            // Standard single-allocator creation for non-hybrid_idx models.
+            sp.slot_memories[i_slot] = llama_memory_create_with_alloc(
+                ctx_tgt, sp.allocators[i_slot].get());
+
+            SRV_INF("stream: slot %d main backing created lazily (%u cells, ~%.0f MiB)\n",
+                    i_slot, sp.allocators[i_slot]->cells_allocated(),
+                    (double)sp.allocators[i_slot]->total_bytes() / (1024.0 * 1024.0));
+        }
+
         if (!sp.slot_memories[i_slot]) {
             SRV_ERR("stream: failed to create KV memory for slot %d\n", i_slot);
             sp.allocators[i_slot].reset();
+            sp.allocators_idx[i_slot].reset();
             return false;
         }
-
-        SRV_INF("stream: slot %d main backing created lazily (%u cells, ~%.0f MiB)\n",
-                i_slot, sp.allocators[i_slot]->cells_allocated(),
-                (double)sp.allocators[i_slot]->total_bytes() / (1024.0 * 1024.0));
     }
 
     // draft/MTP context backing (lockstep; skipped when there is no independent draft KV)

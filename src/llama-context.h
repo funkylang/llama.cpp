@@ -66,7 +66,8 @@ struct llama_context {
     // stream mode: create an additional memory for this context, backed by an external
     // allocator, with the exact KV configuration of this context (so it can be swapped in as
     // the active memory via set_active_memory()). Non-owning wrt the allocator.
-    llama_memory_t create_secondary_memory(void * external_allocator) const;
+    // If idx_allocator is non-null, it backs the indexer KV cache in hybrid_idx models.
+    llama_memory_t create_secondary_memory(void * external_allocator, void * idx_allocator = nullptr) const;
 
     // stream mode: report the per-device configs needed to build an external KV allocator
     // that exactly fits this context's KV cache. Reads the real bytes-per-cell from this context's
@@ -74,6 +75,10 @@ struct llama_context {
     // layout, so these values apply to it as well. `initial_cells` is the starting capacity in
     // cells for every device (it grows on demand). Empty if there is no usable KV memory yet.
     std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config> kv_alloc_configs(uint32_t initial_cells) const;
+
+    // stream mode: same as kv_alloc_configs but for the indexer cache in hybrid_idx models (Qwen4 etc.).
+    // Empty when this context's model has no indexer.
+    std::map<ggml_backend_buffer_type_t, llama_stream_pool_device_config> kv_alloc_configs_idx(uint32_t initial_cells) const;
 
     ggml_backend_sched_t get_sched() const;
 
@@ -392,6 +397,11 @@ private:
     // independent of pool size / kv-fit — so it persists after the internal pool is freed and
     // lets kv_alloc_configs() size external allocators with no live memory (realloc-NULL style).
     std::map<ggml_backend_buffer_type_t, uint64_t> kv_bytes_per_cell;
+
+    // fork stream: per-device bytes-per-cell for the INDEXER cache only (hybrid_idx models).
+    // Captured alongside kv_bytes_per_cell in the ctor from mem_idx->memory_breakdown().
+    // kv_alloc_configs_idx() uses this map to size the separate idx pool allocator.
+    std::map<ggml_backend_buffer_type_t, uint64_t> kv_idx_bytes_per_cell;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
