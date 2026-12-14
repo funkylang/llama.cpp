@@ -52,9 +52,9 @@ public:
     //
 
     llama_memory_context_ptr init_batch(
-            llama_batch_allocr & balloc,
-            uint32_t n_ubatch,
-            bool embd_all) override;
+        llama_batch_allocr & balloc,
+        uint32_t n_ubatch,
+        bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
 
@@ -69,6 +69,10 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    // fork stream: both attention and indexer caches must grow in sync
+    bool kv_grow_if_needed(uint32_t n_cells) override;
+    uint32_t get_kv_allocated_cells() const override;
 
     // state write/load
 

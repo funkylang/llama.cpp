@@ -253,6 +253,41 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+// fork stream: resize both attention AND indexer caches in lockstep so they stay
+// cell-for-cell aligned (Qwen4's graph builder asserts this). The base-class
+// version would only grow mem_attn, leaving mem_idx behind.
+bool llama_memory_hybrid_idx::kv_grow_if_needed(uint32_t n_cells) {
+    if (!llama_memory_hybrid::kv_grow_if_needed(n_cells)) {
+        return false; // attention side failed or has no external buffers
+    }
+
+    if (mem_idx && !mem_idx->kv_grow_if_needed(n_cells)) {
+        LLAMA_LOG_ERROR("%s: indexer cache failed to grow in lockstep with attention\n", __func__);
+        return false;
+    }
+
+    return true;
+}
+
+uint32_t llama_memory_hybrid_idx::get_kv_allocated_cells() const {
+    // the usable capacity is the smaller of the two, which must never lag: a mismatch
+    // would let decode write past the indexer's pool before the next resize.
+    const uint32_t n_attn = llama_memory_hybrid::get_kv_allocated_cells();
+
+    if (!mem_idx) {
+        return n_attn;
+    }
+
+    const uint32_t n_idx  = mem_idx->get_kv_allocated_cells();
+
+    if (n_idx < n_attn) {
+        LLAMA_LOG_ERROR("%s: indexer cache (%u cells) lagging behind attention cache (%u cells)\n",
+                        __func__, n_idx, n_attn);
+    }
+
+    return std::min(n_attn, n_idx);
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
