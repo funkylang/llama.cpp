@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-14 14:55:13 Qwen4 lockstep attention+indexer KV growth for stream mode"
+#define FORK_VERSION "2026-12-14 15:30:11 Separate allocator for Qwen4 indexer KV cache (fix resize invalidation)"

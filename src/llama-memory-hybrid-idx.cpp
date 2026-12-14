@@ -67,10 +67,12 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
+        // Separate allocator: sharing the pool with mem_attn causes resize_kv to invalidate
+        // the indexer's tensor pointers when the attention cache grows/shrinks
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", true, kv_alloc);
+            nullptr, filter_idx, nullptr, nullptr, "idx_", true, nullptr);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
