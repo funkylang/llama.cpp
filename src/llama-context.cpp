@@ -571,6 +571,10 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
             /*.n_kv_cache=*/ params.n_kv_cache,
         };
+        // External allocators are only used for secondary (stream mode) memories;
+        // the context's own internal memory must use them (nullptr).
+        params_mem.kv_alloc      = nullptr;
+        params_mem.kv_alloc_idx  = nullptr;
 
         memory = llama_memory_ptr(model.create_memory(params_mem, cparams), [](llama_memory_i * p) { delete p; });
 
@@ -1177,9 +1181,9 @@ llama_memory_t llama_context::create_secondary_memory(void * external_allocator,
 
     // If an idx allocator is provided (Qwen4/hybrid_idx stream mode), pass it through so that
     // mem_idx can use a separate external pool instead of its own static allocation.
-    if (idx_allocator) {
-        params_mem.kv_alloc_idx = static_cast<llama_stream_pool_allocator *>(idx_allocator);
-    }
+    // Otherwise explicitly set to nullptr to avoid using uninitialized memory.
+    params_mem.kv_alloc_idx = idx_allocator ? 
+        static_cast<llama_stream_pool_allocator *>(idx_allocator) : nullptr;
 
     auto * mem_i = model.create_memory(params_mem, cp);
     return reinterpret_cast<llama_memory_t>(mem_i);

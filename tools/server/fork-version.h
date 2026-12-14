@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-14 15:30:11 Separate allocator for Qwen4 indexer KV cache (fix resize invalidation)"
+#define FORK_VERSION "2026-12-14 21:33:44 Qwen4 stream mode: fix out-of-bounds vector access + uninitialized allocators"

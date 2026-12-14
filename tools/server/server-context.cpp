@@ -1928,6 +1928,9 @@ private:
             sp.slot_memories.assign(params_base.n_parallel, nullptr);
             sp.allocators_dft.resize(params_base.n_parallel);
             sp.slot_memories_dft.assign(params_base.n_parallel, nullptr);
+            // Separate idx allocator for hybrid_idx models (Qwen4 etc.). Resized to match
+            // but may remain empty (nullptr entries) for non-hybrid models.
+            sp.allocators_idx.resize(params_base.n_parallel);
 
             SRV_INF("stream: internal pools released; %d slot backing(s) deferred until first use\n",
                     params_base.n_parallel);
