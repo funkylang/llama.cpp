@@ -4938,6 +4938,9 @@ private:
 
                                 if (!ok) {
                                     SLT_WRN(slot, "stream: failed to pre-allocate KV capacity of %u cells\n", n_required);
+                                    // Fail fast - we cannot safely continue with insufficient capacity
+                                    add_ok = false;
+                                    return;
                                 }
                             }
                         }

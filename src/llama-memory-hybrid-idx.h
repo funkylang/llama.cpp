@@ -19,28 +19,30 @@ public:
     llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
-                            /* attn */
+                           /* attn */
                 ggml_type   type_k,
                 ggml_type   type_v,
                      bool   v_trans,
                  uint32_t   kv_size,
                  uint32_t   n_swa,
            llama_swa_type   swa_type,
-                            /* recurrent */
+                           /* recurrent */
                 ggml_type   type_r,
                 ggml_type   type_s,
                  uint32_t   rs_size,
-                            /* common */
+                           /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
                      bool   offload,
                      bool   unified,
-                            /* layer filters */
+                           /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                            /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+                           /* the indexer cache exists only if this is given */
+    const layer_filter_cb & filter_idx,
+                           /* fork stream: external allocator for the attention part only */
+       class llama_stream_pool_allocator * kv_alloc = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
