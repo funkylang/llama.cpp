@@ -1353,14 +1353,20 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         return true;
     }
 
-    const uint32_t new_kv = n_cells;
-    const uint32_t old_kv = cur_cells;  // current physical allocation
-    // Number of cell rows physically migrated (for a shrink: only what fits the smaller buffer).
-    const uint32_t migrate_kv = std::min(new_kv, old_kv);
+    const uint32_t new_kv = n_cells;          // rows per stream in the new layout
+    // Rows per stream in the live (old) layout. The pool counts TOTAL stream-cells, so
+    // dividing by n_stream gives the rows each stream's region actually holds — that is
+    // what migration bounds must use (mixing the two units corrupts the copy extents).
+    const uint32_t old_rows = cur_cells / n_stream;
+    // Number of cell rows physically migrated per stream (for a shrink: only what fits
+    // in the smaller buffer).
+    const uint32_t migrate_kv = std::min(new_kv, old_rows);
 
     // Stage a resize allocation on every device (handles both grow and shrink).
-    // The allocator rounds internally to alloc_multiple_cells.
-    if (!kv_alloc_->stage_resize(n_cells)) {
+    // The allocator rounds internally to alloc_multiple_cells. Pool accounting is in
+    // TOTAL stream-cells (n_cells rows per stream x n_stream streams), matching the
+    // grow/shrink decision above — staging n_cells alone under-allocates for n_stream > 1.
+    if (!kv_alloc_->stage_resize(target_cells)) {
         LLAMA_LOG_ERROR("%s: resize_kv() failed to stage %s KV buffer\n", __func__,
                         need_grow ? "larger" : "smaller");
         return false;
@@ -1424,7 +1430,7 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             ggml_tensor * const t   = storages[i];
             const size_t nb1        = t->nb[1];                  // per-cell byte stride
             const size_t nb2_new    = (size_t)new_kv * nb1;      // new stream stride
-            const size_t nb2_old    = (size_t)old_kv * nb1;      // old stream stride
+            const size_t nb2_old    = (size_t)old_rows * nb1;    // old stream stride
 
             for (uint32_t s = 0; s < n_stream; ++s) {
                 copy_ops.push_back({
@@ -1435,14 +1441,14 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
                 });
             }
 
-            if (need_grow && new_kv > old_kv) {
+            if (need_grow && new_kv > old_rows) {
                 // Tail cells beyond the migrated range stay unwritten — zero them.
                 // One clear op per stream: each stream's tail starts where its copy ended.
                 for (uint32_t s = 0; s < n_stream; ++s) {
                     clear_ops.push_back({
                         buft,
-                        static_cast<char *>(t->data) + s * nb2_new + (size_t)old_kv * nb1,
-                        (uint64_t)(new_kv - old_kv) * nb1
+                        static_cast<char *>(t->data) + s * nb2_new + (size_t)old_rows * nb1,
+                        (uint64_t)(new_kv - old_rows) * nb1
                     });
                 }
             }
@@ -1492,12 +1498,13 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 
     char freed_str[64];
     if (need_shrink) {
-        snprintf(freed_str, sizeof(freed_str), ", freed %u", old_kv - new_kv);
+        snprintf(freed_str, sizeof(freed_str), ", freed %u", old_rows - new_kv);
     } else {
         freed_str[0] = 0;
     }
-    LLAMA_LOG_WARN("%s: %s KV cache %u -> %u cells (migrated %u%s)\n", __func__,
-                   need_grow ? "grown" : "shrunk", old_kv, new_kv, migrate_kv, freed_str);
+    LLAMA_LOG_WARN("%s: %s KV cache %u -> %u cells (migrated %u%s) [pool %u -> %u total]\n", __func__,
+                   need_grow ? "grown" : "shrunk", old_rows, new_kv, migrate_kv, freed_str,
+                   cur_cells, target_cells);
     return true;
 }
 
