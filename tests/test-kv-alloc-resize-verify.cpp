@@ -62,7 +62,7 @@ int main(int argc, char ** argv) {
     }
 
     // Create external KV allocator with initial size of 8192 cells
-    void * alloc_handle = llama_context_create_kv_allocator(ctx, 8192);
+    void * alloc_handle = llama_context_create_kv_allocator(ctx, 8192, "test");
     CHECK(alloc_handle != nullptr, "external KV allocator created");
     if (!alloc_handle) {
         return 1;

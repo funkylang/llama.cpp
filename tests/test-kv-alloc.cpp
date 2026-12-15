@@ -57,7 +57,7 @@ int main(int argc, char ** argv) {
 
     // Create the external KV allocator from this context's own KV layout.
     const uint32_t n_ctx_seq = llama_n_ctx_seq(ctx);
-    void * alloc_handle = llama_context_create_kv_allocator(ctx, n_ctx_seq);
+    void * alloc_handle = llama_context_create_kv_allocator(ctx, n_ctx_seq, "test");
     CHECK(alloc_handle != nullptr, "external KV allocator created");
     if (!alloc_handle) {
         return 1;

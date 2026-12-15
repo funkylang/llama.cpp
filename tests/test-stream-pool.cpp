@@ -38,7 +38,7 @@ int main() {
 
     // ---- Test 1: basic alloc rounds up to the multiple ----
     {
-        llama_stream_pool_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg, "test");
         bool ok = kv.alloc(5);  // needs round_up(5,8)=8 cells
         CHECK(ok, "alloc(5) succeeds");
         CHECK(kv.base() != nullptr, "base() non-null after alloc");
@@ -49,7 +49,7 @@ int main() {
 
     // ---- Test 2: grow_to preserves data (Tier 1 path) ----
     {
-        llama_stream_pool_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg, "test");
         CHECK(kv.alloc(8), "alloc(8) ok");
         uint8_t * p0 = (uint8_t *) kv.base();
 
@@ -75,7 +75,7 @@ int main() {
 
     // ---- Test 3: grow_to that already fits is a no-op (no realloc, stable pointer) ----
     {
-        llama_stream_pool_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg, "test");
         CHECK(kv.alloc(16), "alloc(16) ok");
         kv.set_cells_used(4);
         fill_pattern((uint8_t *) kv.base(), kv.bytes_used(), 9);
@@ -89,7 +89,7 @@ int main() {
 
     // ---- Test 4: repeated growth with data integrity each step ----
     {
-        llama_stream_pool_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg, "test");
         CHECK(kv.alloc(8), "alloc(8) ok for multi-growth test");
         // keep 2 cells of meaningful data alive across several grows
         kv.set_cells_used(2);
@@ -113,7 +113,7 @@ int main() {
 
     // ---- Test 5: bytes_used reflects set_cells_used ----
     {
-        llama_stream_pool_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg, "test");
         CHECK(kv.alloc(8), "alloc ok");
         kv.set_cells_used(3);
         CHECK(kv.bytes_used() == 3u * bytes_per_cell, "bytes_used == 3*cell_size after set_cells_used(3)");
@@ -121,7 +121,7 @@ int main() {
 
     // ---- Test 6: alloc with zero config fails gracefully ----
     {
-        llama_stream_pool_buffer kv(buft, cfg);
+        llama_stream_pool_buffer kv(buft, cfg, "test");
         bool ok = kv.alloc(0);
         CHECK(!ok, "alloc(0) returns false");
     }

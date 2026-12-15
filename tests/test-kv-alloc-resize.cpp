@@ -69,7 +69,7 @@ int main(int argc, char ** argv) {
     }
 
     // Create the external KV allocator and capture its initial buffer.
-    void * alloc_handle = llama_context_create_kv_allocator(ctx, 8192);
+    void * alloc_handle = llama_context_create_kv_allocator(ctx, 8192, "test");
     CHECK(alloc_handle != nullptr, "external KV allocator created");
     if (!alloc_handle) {
         return 1;
