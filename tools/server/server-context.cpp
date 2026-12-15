@@ -86,6 +86,10 @@ struct stream_mode_state {
     // Created and managed alongside the main allocators for stream mode.
     std::vector<std::unique_ptr<llama_stream_pool_allocator>> allocators_idx;
 
+    // Same, for the draft/MTP context's indexer cache: its mem_idx needs a dedicated pool too,
+    // otherwise it falls back to internal allocation and fails lockstep resize with mem_attn.
+    std::vector<std::unique_ptr<llama_stream_pool_allocator>> allocators_dft_idx;
+
     // Current active slot index (for tracking which memory is bound)
     int32_t active_slot = -1;
 
@@ -124,7 +128,7 @@ static bool stream_pool_ensure_slot_backing(
                 stream_mode_state & sp) {
     // main context backing
     if (!sp.slot_memories[i_slot]) {
-        void * handle = llama_context_create_kv_allocator(ctx_tgt, n_cells);
+        void * handle = llama_context_create_kv_allocator(ctx_tgt, n_cells, "main");
         if (!handle) {
             SRV_ERR("stream: failed to create KV allocator for slot %d\n", i_slot);
             return false;
@@ -134,7 +138,7 @@ static bool stream_pool_ensure_slot_backing(
 
         // Create a separate idx allocator for Qwen4/hybrid_idx models if needed.
         // Returns nullptr if this model has no indexer cache (non-Qwen4).
-        void * idx_handle = llama_context_create_kv_allocator_idx(ctx_tgt, n_cells);
+        void * idx_handle = llama_context_create_kv_allocator_idx(ctx_tgt, n_cells, "main-idx");
         SRV_INF("stream: created idx allocator handle=%p for slot %d\n", idx_handle, i_slot);
         sp.allocators_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(idx_handle));
 
@@ -166,7 +170,7 @@ static bool stream_pool_ensure_slot_backing(
 
     // draft/MTP context backing (lockstep; skipped when there is no independent draft KV)
     if (ctx_dft && i_slot < (int32_t)sp.slot_memories_dft.size() && !sp.slot_memories_dft[i_slot]) {
-        void * handle = llama_context_create_kv_allocator(ctx_dft, n_cells);
+        void * handle = llama_context_create_kv_allocator(ctx_dft, n_cells, "draft");
         if (!handle) {
             SRV_INF("stream: draft has no independent KV cache for slot %d - skipping\n", i_slot);
             return true;
@@ -174,16 +178,30 @@ static bool stream_pool_ensure_slot_backing(
 
         sp.allocators_dft[i_slot].reset(static_cast<llama_stream_pool_allocator *>(handle));
 
-        sp.slot_memories_dft[i_slot] = llama_memory_create_with_alloc(ctx_dft, sp.allocators_dft[i_slot].get());
+        // A hybrid_idx draft context (Qwen4 MTP) also needs a separate idx allocator, or its
+        // mem_idx falls back to internal allocation and fails lockstep resize with mem_attn.
+        void * dft_idx_handle = llama_context_create_kv_allocator_idx(ctx_dft, n_cells, "draft-idx");
+        sp.allocators_dft_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(dft_idx_handle));
+
+        if (sp.allocators_dft_idx[i_slot]) {
+            sp.slot_memories_dft[i_slot] = llama_memory_create_with_allocs(
+                ctx_dft, sp.allocators_dft[i_slot].get(), sp.allocators_dft_idx[i_slot].get());
+        } else {
+            sp.slot_memories_dft[i_slot] = llama_memory_create_with_alloc(ctx_dft, sp.allocators_dft[i_slot].get());
+        }
         if (!sp.slot_memories_dft[i_slot]) {
             SRV_ERR("stream: failed to create draft KV memory for slot %d\n", i_slot);
             sp.allocators_dft[i_slot].reset();
+            sp.allocators_dft_idx[i_slot].reset();
             return false;
         }
 
-        SRV_INF("stream: slot %d draft backing created lazily (%u cells, ~%.0f MiB)\n",
+        const double dft_bytes = sp.allocators_dft[i_slot]->total_bytes() +
+            (sp.allocators_dft_idx[i_slot] ? sp.allocators_dft_idx[i_slot]->total_bytes() : 0.0);
+        SRV_INF("stream: slot %d draft backing created lazily (%u cells, ~%.0f MiB%s)\n",
                 i_slot, sp.allocators_dft[i_slot]->cells_allocated(),
-                (double)sp.allocators_dft[i_slot]->total_bytes() / (1024.0 * 1024.0));
+                dft_bytes / (1024.0 * 1024.0),
+                sp.allocators_dft_idx[i_slot] ? " (incl. idx)" : "");
     }
 
     return true;
@@ -1932,6 +1950,7 @@ private:
             // Separate idx allocator for hybrid_idx models (Qwen4 etc.). Resized to match
             // but may remain empty (nullptr entries) for non-hybrid models.
             sp.allocators_idx.resize(params_base.n_parallel);
+            sp.allocators_dft_idx.resize(params_base.n_parallel);
 
             SRV_INF("stream: internal pools released; %d slot backing(s) deferred until first use\n",
                     params_base.n_parallel);
@@ -4960,15 +4979,15 @@ private:
                                     ok = llama_memory_ensure_kv_capacity(ctx_dft, sp.slot_memories_dft[sp.sched_current], n_required) && ok;
                                 }
 
-                                SLT_INF(slot, "stream: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
-                                        n_required, n_prompt);
-
                                 if (!ok) {
                                     SLT_WRN(slot, "stream: failed to pre-allocate KV capacity of %u cells\n", n_required);
                                     // Fail fast - we cannot safely continue with insufficient capacity
                                     add_ok = false;
                                     return;
                                 }
+
+                                SLT_INF(slot, "stream: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
+                                        n_required, n_prompt);
                             }
                         }
 

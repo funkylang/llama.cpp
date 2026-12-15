@@ -5524,7 +5524,7 @@ bool llama_memory_kv_pure_move(llama_context * ctx, llama_memory_t mem) {
     return ok;
 }
 
-void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t initial_cells) {
+void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t initial_cells, const char * name) {
     // NOTE: initial_cells == 0 is now VALID and means "use the context's full pool size".
     if (!ctx) {
         return nullptr;
@@ -5536,6 +5536,7 @@ void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t ini
     }
 
     auto * alloc = new llama_stream_pool_allocator(configs);
+    alloc->set_name(name);  // applied before alloc_initial() so buffers log the pool name
     if (!alloc->alloc_initial()) {
         delete alloc;
         return nullptr;
@@ -5547,7 +5548,7 @@ void * llama_context_create_kv_allocator(const llama_context * ctx, uint32_t ini
 // fork stream: create a separate stream pool allocator for the indexer cache (Qwen4 etc.).
 // Uses kv_alloc_configs_idx() which reads the idx-only bytes-per-cell map captured in the
 // context constructor. Returns nullptr if this model has no indexer cache (map is empty).
-void * llama_context_create_kv_allocator_idx(const llama_context * ctx, uint32_t initial_cells) {
+void * llama_context_create_kv_allocator_idx(const llama_context * ctx, uint32_t initial_cells, const char * name) {
     if (!ctx) {
         return nullptr;
     }
@@ -5555,17 +5556,18 @@ void * llama_context_create_kv_allocator_idx(const llama_context * ctx, uint32_t
     auto configs = ctx->kv_alloc_configs_idx(initial_cells);
     if (configs.empty()) {
         // Model has no indexer cache — nothing to allocate.
-        LLAMA_LOG_INFO("%s: no indexer bytes-per-cell captured; returning nullptr\\n", __func__);
+        LLAMA_LOG_INFO("%s: no indexer bytes-per-cell captured; returning nullptr\n", __func__);
         return nullptr;
     }
 
     auto * alloc = new llama_stream_pool_allocator(configs);
+    alloc->set_name(name);  // applied before alloc_initial() so buffers log the pool name
     if (!alloc->alloc_initial()) {
         delete alloc;
         return nullptr;
     }
 
-    LLAMA_LOG_INFO("%s: idx allocator created (initial_cells=%u)\\n", __func__, initial_cells);
+    LLAMA_LOG_INFO("%s: idx allocator created (initial_cells=%u)\n", __func__, initial_cells);
     return static_cast<void *>(alloc);
 }
 

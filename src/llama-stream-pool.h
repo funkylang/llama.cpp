@@ -43,10 +43,14 @@ struct llama_stream_pool_config {
 
 class llama_stream_pool_buffer {
 public:
+    // pool_name identifies this pool in logs (e.g. "main", "main-idx"); may be empty.
     llama_stream_pool_buffer(
         ggml_backend_buffer_type_t buft,
-        const llama_stream_pool_config & config);
+        const llama_stream_pool_config & config,
+        const char * pool_name);
     ~llama_stream_pool_buffer();
+
+    const char * pool_name() const { return pool_name_ ? pool_name_ : ""; }
 
     // not movable while a buffer is live (device pointer must stay stable)
     llama_stream_pool_buffer(const llama_stream_pool_buffer &) = delete;
@@ -163,6 +167,9 @@ private:
 
     ggml_backend_buffer_type_t buft_;
     llama_stream_pool_config config_;
+    // name of the owning pool, for logging; points at the allocator's name string,
+    // which outlives every log use (allocator deletes its buffers in its own body).
+    const char * pool_name_ = "";
 
     ggml_backend_buffer_t buffer_ = nullptr;  // current live device buffer
     void * base_ = nullptr;                   // its base pointer (stable until grow/alloc)
@@ -222,6 +229,12 @@ public:
     // Non-copyable/movable (owns device buffers)
     llama_stream_pool_allocator(const llama_stream_pool_allocator &) = delete;
     llama_stream_pool_allocator & operator=(const llama_stream_pool_allocator &) = delete;
+
+    // Human-readable pool name for logging (e.g. "main", "draft-idx"). Must be set before
+    // alloc_initial()/get_buffer() so freshly created buffers log it. The string must outlive
+    // the allocator.
+    void set_name(const char * name) { name_ = name; }
+    const char * name() const { return name_ ? name_ : ""; }
 
     // Allocate initial regions for all devices based on their config's initial_cells.
     // Returns false if any allocation fails.
@@ -295,4 +308,7 @@ private:
     };
 
     std::map<ggml_backend_buffer_type_t, device_state, std::less<>> devices_;
+
+    // Pool name for logging (see set_name). Owned by caller; must outlive this allocator.
+    const char * name_ = "";
 };

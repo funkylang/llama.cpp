@@ -59,9 +59,11 @@ static constexpr uint64_t ZERO_BANK_BYTES = 64u * 1024u * 1024u;
 
 llama_stream_pool_buffer::llama_stream_pool_buffer(
         ggml_backend_buffer_type_t buft,
-        const llama_stream_pool_config & config) :
+        const llama_stream_pool_config & config,
+        const char * pool_name) :
     buft_(buft),
-    config_(config) {
+    config_(config),
+    pool_name_(pool_name ? pool_name : "") {
 }
 
 llama_stream_pool_buffer::~llama_stream_pool_buffer() {
@@ -69,8 +71,8 @@ llama_stream_pool_buffer::~llama_stream_pool_buffer() {
     if (buffer_) {
         void * const base = base_;
         const uint64_t nbytes = bytes_allocated();
-        LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                       ggml_backend_buft_name(buft_), base, (unsigned long long)nbytes);
+        LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), base, (unsigned long long)nbytes);
         ggml_backend_buffer_free(buffer_);
         buffer_ = nullptr;
     }
@@ -121,8 +123,8 @@ bool llama_stream_pool_buffer::alloc(uint32_t cells) {
     base_            = ggml_backend_buffer_get_base(buf);
     cells_allocated_ = (uint32_t)cells_aligned;
     cells_used_      = 0;
-    LLAMA_LOG_WARN("[KV-ALLOCATED] device=%s: %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), base_, (unsigned long long)nbytes);
+    LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes)\n",
+                   pool_name_, ggml_backend_buft_name(buft_), base_, (unsigned long long)nbytes);
     return true;
 }
 
@@ -139,16 +141,16 @@ bool llama_stream_pool_buffer::grow_to(uint32_t cells) {
     ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft_, new_nbytes);
     if (new_buf) {
         void * const new_base = ggml_backend_buffer_get_base(new_buf);
-        LLAMA_LOG_WARN("[KV-ALLOCATED] device=%s: %p (%llu bytes)\n",
-                       ggml_backend_buft_name(buft_), new_base, (unsigned long long)new_nbytes);
-        LLAMA_LOG_WARN("[KV-MOVE] device=%s: %p -> %p (%llu bytes)\n",
-                       ggml_backend_buft_name(buft_), base_, new_base,
+        LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), new_base, (unsigned long long)new_nbytes);
+        LLAMA_LOG_WARN("[KV-MOVE] %s device=%s: %p -> %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), base_, new_base,
                        (unsigned long long)new_nbytes);
         if (move_data(buffer_, base_, new_buf, new_base, n_bytes_preserve)) {
             void * const old_base = base_;
             const uint64_t old_bytes = bytes_allocated();
-            LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                           ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
+            LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                           pool_name_, ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
             ggml_backend_buffer_free(buffer_);
             buffer_          = new_buf;
             base_            = new_base;
@@ -156,8 +158,8 @@ bool llama_stream_pool_buffer::grow_to(uint32_t cells) {
             return true;
         }
         // unexpected: copy failed even with both buffers live; fall through to Tier 2
-        LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                       ggml_backend_buft_name(buft_), new_base, (unsigned long long)new_nbytes);
+        LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), new_base, (unsigned long long)new_nbytes);
         ggml_backend_buffer_free(new_buf);
     }
 
@@ -166,8 +168,8 @@ bool llama_stream_pool_buffer::grow_to(uint32_t cells) {
         if (buffer_) {
             void * const old_base = base_;
             const uint64_t old_bytes = bytes_allocated();
-            LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                           ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
+            LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                           pool_name_, ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
             ggml_backend_buffer_free(buffer_);
         }
         buffer_ = ggml_backend_buft_alloc_buffer(buft_, new_nbytes);
@@ -177,8 +179,8 @@ bool llama_stream_pool_buffer::grow_to(uint32_t cells) {
         base_            = ggml_backend_buffer_get_base(buffer_);
         cells_allocated_ = (uint32_t)needed;
         cells_used_      = 0;
-        LLAMA_LOG_WARN("[KV-ALLOCATED] device=%s: %p (%llu bytes)\n",
-                       ggml_backend_buft_name(buft_), base_, (unsigned long long)new_nbytes);
+        LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), base_, (unsigned long long)new_nbytes);
         return true;
     }
 
@@ -190,8 +192,8 @@ bool llama_stream_pool_buffer::grow_to(uint32_t cells) {
     {
         void * const old_base = base_;
         const uint64_t old_bytes = bytes_allocated();
-        LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                       ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
+        LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
         ggml_backend_buffer_free(buffer_);
         buffer_ = nullptr;
         base_   = nullptr;
@@ -207,11 +209,11 @@ bool llama_stream_pool_buffer::grow_to(uint32_t cells) {
 
     base_            = ggml_backend_buffer_get_base(buffer_);
     cells_allocated_ = (uint32_t)needed;
-    LLAMA_LOG_WARN("[KV-ALLOCATED] device=%s: %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), base_, (unsigned long long)new_nbytes);
+    LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes)\n",
+                   pool_name_, ggml_backend_buft_name(buft_), base_, (unsigned long long)new_nbytes);
     if (!write_back(host_staging.data(), base_, n_bytes_preserve)) {
-        LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                       ggml_backend_buft_name(buft_), base_, (unsigned long long)new_nbytes);
+        LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), base_, (unsigned long long)new_nbytes);
         ggml_backend_buffer_free(buffer_);
         buffer_          = nullptr;
         base_            = nullptr;
@@ -344,8 +346,8 @@ bool llama_stream_pool_buffer::grow_staged(uint32_t cells) {
     staged_buf_   = new_buf;
     staged_base_  = ggml_backend_buffer_get_base(new_buf);
     staged_cells_ = (uint32_t)needed;
-    LLAMA_LOG_WARN("[KV-ALLOCATED] device=%s: %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), staged_base_, (unsigned long long)nbytes);
+    LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes)\n",
+                   pool_name_, ggml_backend_buft_name(buft_), staged_base_, (unsigned long long)nbytes);
     return true;
 }
 
@@ -358,8 +360,8 @@ bool llama_stream_pool_buffer::stage_resize(uint32_t cells) {
         return true;  // exact match — nothing to stage; caller checks has_staged()
     }
     const size_t nbytes = size_t(needed) * config_.bytes_per_cell;
-    LLAMA_LOG_WARN("[KV-STAGE-RESIZE] device=%s: staging %llu bytes (cells %u -> %llu)\n",
-                   ggml_backend_buft_name(buft_),
+    LLAMA_LOG_WARN("[KV-STAGE-RESIZE] %s device=%s: staging %llu bytes (cells %u -> %llu)\n",
+                   pool_name_, ggml_backend_buft_name(buft_),
                    (unsigned long long)nbytes, cells_allocated_, (unsigned long long)needed);
 
     ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft_, nbytes);
@@ -371,8 +373,8 @@ bool llama_stream_pool_buffer::stage_resize(uint32_t cells) {
     staged_buf_   = new_buf;
     staged_base_  = ggml_backend_buffer_get_base(new_buf);
     staged_cells_ = (uint32_t)needed;
-    LLAMA_LOG_WARN("[KV-ALLOCATED] device=%s: %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), staged_base_, (unsigned long long)nbytes);
+    LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes)\n",
+                   pool_name_, ggml_backend_buft_name(buft_), staged_base_, (unsigned long long)nbytes);
     return true;
 }
 
@@ -392,8 +394,8 @@ bool llama_stream_pool_buffer::move_staged() {
     staged_buf_   = new_buf;
     staged_base_  = ggml_backend_buffer_get_base(new_buf);
     staged_cells_ = cells_allocated_;
-    LLAMA_LOG_WARN("[KV-ALLOCATED] device=%s: %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), staged_base_, (unsigned long long)nbytes);
+    LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes)\n",
+                   pool_name_, ggml_backend_buft_name(buft_), staged_base_, (unsigned long long)nbytes);
     return true;
 }
 
@@ -403,8 +405,8 @@ bool llama_stream_pool_buffer::grow_staged_commit() {
     }
     void * const old_base = base_;
     const uint64_t old_bytes = bytes_allocated();
-    LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
+    LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                   pool_name_, ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
     ggml_backend_buffer_free(buffer_);
     buffer_          = staged_buf_;
     base_            = staged_base_;
@@ -425,8 +427,8 @@ bool llama_stream_pool_buffer::grow_staged_commit_retain() {
 
     void * const old_base = base_;
     const uint64_t new_bytes = size_t(staged_cells_) * config_.bytes_per_cell;
-    LLAMA_LOG_WARN("[KV-MOVE] device=%s: %p -> %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), old_base, staged_base_, (unsigned long long)new_bytes);
+    LLAMA_LOG_WARN("[KV-MOVE] %s device=%s: %p -> %p (%llu bytes)\n",
+                   pool_name_, ggml_backend_buft_name(buft_), old_base, staged_base_, (unsigned long long)new_bytes);
 
     retained_buf_   = buffer_;
     retained_base_  = base_;
@@ -452,8 +454,8 @@ void llama_stream_pool_buffer::release_retained_region() {
     if (retained_buf_) {
         void * const base = retained_base_;
         const uint64_t nbytes = retained_bytes_;
-        LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                       ggml_backend_buft_name(buft_), base, (unsigned long long)nbytes);
+        LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), base, (unsigned long long)nbytes);
         ggml_backend_buffer_free(retained_buf_);
         retained_buf_   = nullptr;
         retained_base_  = nullptr;
@@ -467,8 +469,8 @@ void llama_stream_pool_buffer::grow_staged_abort() {
     }
     void * const base = staged_base_;
     const uint64_t nbytes = size_t(staged_cells_) * config_.bytes_per_cell;
-    LLAMA_LOG_WARN("[KV-FREE] device=%s: %p (%llu bytes)\n",
-                   ggml_backend_buft_name(buft_), base, (unsigned long long)nbytes);
+    LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                   pool_name_, ggml_backend_buft_name(buft_), base, (unsigned long long)nbytes);
     ggml_backend_buffer_free(staged_buf_);
     staged_buf_   = nullptr;
     staged_base_  = nullptr;
@@ -506,7 +508,7 @@ bool llama_stream_pool_allocator::alloc_initial() {
             llama_stream_pool_config kv_cfg;
             kv_cfg.bytes_per_cell = dev_state.config.bytes_per_cell;
             
-            dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg);
+            dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg, name_);
             
             // Allocate initial region based on config's initial_cells
             if (!dev_state.buffer->alloc(dev_state.config.initial_cells)) {
@@ -557,7 +559,7 @@ ggml_backend_buffer_t llama_stream_pool_allocator::get_buffer(ggml_backend_buffe
         llama_stream_pool_config kv_cfg;
         kv_cfg.bytes_per_cell = dev_state.config.bytes_per_cell;
         
-        dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg);
+        dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg, name_);
         
         if (!dev_state.buffer->alloc(dev_state.config.initial_cells)) {
             LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to allocate initial region for device %s\n", 
@@ -725,8 +727,8 @@ bool llama_stream_pool_allocator::parallel_copy(
         uint64_t n_bytes = 0;
         for (const auto & op : copy_ops) { n_bytes += op.n_bytes; }
         for (const auto & op : clear_ops) { n_bytes += op.n_bytes; }
-        LLAMA_LOG_WARN("[KV-COPY] %zu copy + %zu clear ops, %llu bytes\n",
-                       copy_ops.size(), clear_ops.size(), (unsigned long long)n_bytes);
+        LLAMA_LOG_WARN("[KV-COPY] %s %zu copy + %zu clear ops, %llu bytes\n",
+                       name_, copy_ops.size(), clear_ops.size(), (unsigned long long)n_bytes);
     }
 
     // Phase 1 — submit everything, no syncs. Each GPU backend runs on its own stream, so all

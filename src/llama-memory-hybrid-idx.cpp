@@ -284,6 +284,15 @@ uint32_t llama_memory_hybrid_idx::get_kv_allocated_cells() const {
         return n_attn;
     }
 
+    // A non-pool-managed (internally allocated) idx cache reports 0 here by its virtual
+    // contract, so surface that configuration error explicitly instead of a confusing
+    // "(0 cells) lagging" line.
+    if (!mem_idx->uses_external_buffers()) {
+        LLAMA_LOG_ERROR("%s: indexer cache is not pool-managed (no external allocator); "
+                        "stream resize/verify cannot cover it\n", __func__);
+        return n_attn;
+    }
+
     const uint32_t n_idx  = mem_idx->get_kv_allocated_cells();
 
     if (n_idx < n_attn) {
