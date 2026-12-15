@@ -599,12 +599,18 @@ llama_context::llama_context(
                 // stream_pool_ensure_slot_backing can build a dedicated allocator for mem_idx
                 // (avoids buffer overlap with mem_attn and lets resize_kv run in lockstep).
                 if (auto * mem_hidx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                    LLAMA_LOG_INFO("%s: detected hybrid_idx memory, checking for indexer cache\\n", __func__);
                     if (const auto * mem_idx = mem_hidx->get_mem_idx()) {
+                        LLAMA_LOG_INFO("%s: found indexer cache, capturing bytes-per-cell\\n", __func__);
                         for (const auto & [buft, bytes] : mem_idx->memory_breakdown()) {
                             if (bytes > 0) {
                                 kv_idx_bytes_per_cell[buft] = bytes / kv_cells;
+                                LLAMA_LOG_INFO("%s:   %s: %llu bytes/cell\\n", __func__, 
+                                    ggml_backend_buft_name(buft), (unsigned long long)(bytes / kv_cells));
                             }
                         }
+                    } else {
+                        LLAMA_LOG_WARN("%s: hybrid_idx memory has no indexer cache!\\n", __func__);
                     }
                 }
             }

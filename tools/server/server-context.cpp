@@ -135,6 +135,7 @@ static bool stream_pool_ensure_slot_backing(
         // Create a separate idx allocator for Qwen4/hybrid_idx models if needed.
         // Returns nullptr if this model has no indexer cache (non-Qwen4).
         void * idx_handle = llama_context_create_kv_allocator_idx(ctx_tgt, n_cells);
+        LLAMA_LOG_INFO("stream: created idx allocator handle=%p for slot %d\\n", idx_handle, i_slot);
         sp.allocators_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(idx_handle));
 
         if (sp.allocators_idx[i_slot]) {
