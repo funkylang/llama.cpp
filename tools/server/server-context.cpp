@@ -139,7 +139,6 @@ static bool stream_pool_ensure_slot_backing(
         // Create a separate idx allocator for Qwen4/hybrid_idx models if needed.
         // Returns nullptr if this model has no indexer cache (non-Qwen4).
         void * idx_handle = llama_context_create_kv_allocator_idx(ctx_tgt, n_cells, "main-idx");
-        SRV_INF("stream: created idx allocator handle=%p for slot %d\n", idx_handle, i_slot);
         sp.allocators_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(idx_handle));
 
         if (sp.allocators_idx[i_slot]) {
@@ -220,6 +219,7 @@ static bool stream_ensure_active_slot(
     common_speculative * spec,
        llama_batch_ext * batch_view,
                int i_slot,
+               int i_task,
         uint32_t n_cells,
             stream_mode_state & sp) {
     if (i_slot < 0 || i_slot == sp.active_slot) {
@@ -247,7 +247,7 @@ static bool stream_ensure_active_slot(
         }
     }
 
-    SRV_INF("stream: active memory bound to slot %d\n", i_slot);
+    SRV_INF("stream: active memory bound to slot %d (task %d)\n", i_slot, i_task);
     sp.active_slot = i_slot;
     return true;
 }
@@ -3727,7 +3727,7 @@ private:
                     // SSM/SWA, not whatever pool was last active from a previous round.
                     if (sp.enabled && slot) {
                         stream_ensure_active_slot(ctx_tgt, ctx_dft, spec.get(), batch.view.batch.get(),
-                                slot->id, stream_pool_required_cells(task.n_tokens()), sp);
+                                slot->id, task.id, stream_pool_required_cells(task.n_tokens()), sp);
                     }
 
                     if (plan.update_cache && prompt_cache) {
@@ -4306,8 +4306,7 @@ private:
                         // Set rr_next to the position after the selected slot for next time
                         sp.rr_next = (idx + 1) % n_slots;
 
-                        SRV_INF("stream: round-robin selected slot %d at index %zu (rr_next=%d)\n",
-                                sp.sched_current, idx, sp.rr_next);
+                        SRV_INF("stream: round-robin -> slot %d\n", sp.sched_current);
                         break;
                     }
                 }
@@ -4361,7 +4360,7 @@ private:
             // active memory (has_live_work guarantees a task for the capacity math).
             const uint32_t n_cells = stream_pool_required_cells(slots[sp.sched_current].task->n_tokens());
             if (!stream_ensure_active_slot(ctx_tgt, ctx_dft, spec.get(), batch.view.batch.get(),
-                    sp.sched_current, n_cells, sp)) {
+                    sp.sched_current, slots[sp.sched_current].task->id, n_cells, sp)) {
                 SRV_ERR("stream: failed to bind slot %d\n", sp.sched_current);
                 abort_all_slots("stream: failed to bind slot " + std::to_string(sp.sched_current));
                 return;
@@ -6629,8 +6628,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id_slot = json_value(data, "id_slot", -1);
             task.prompt_cache_key = json_value(data, "prompt_cache_key", std::string());
 
-            // observability: which conversation key arrived with this request
-            LOG_INF("New completion request with %d tokens (prompt_cache_key = %s)\n",
+            // observability: task id + client key join this request to every later line for it
+            LOG_INF("New completion request (task %d) with %d tokens (prompt_cache_key = %s)\n",
+                    task.id,
                     (int) task.tokens.size(),
                     task.prompt_cache_key.empty() ? "(no id)" : task.prompt_cache_key.c_str());
             sse_ping_interval = task.params.sse_ping_interval;

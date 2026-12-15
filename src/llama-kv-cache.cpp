@@ -275,17 +275,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    // Allocate tensors and initialize buffers to avoid NaNs in padding
-    // fork debug: for the indexer cache, record whether we are even eligible for the
-    // external-allocator path (kv_alloc_ set AND not no_alloc). If this prints false,
-    // get_buffer below is never called and the idx pool silently falls back to internal.
-    if (is_indexer) {
-        LLAMA_LOG_WARN("%s: [IDX-CACHE] name_tag=%s kv_alloc=%p no_alloc=%d -> external_path=%d\n",
-                       __func__, name_tag ? name_tag : "(null)",
-                       (void *) kv_alloc_, (int) no_alloc,
-                       (kv_alloc_ && !no_alloc) ? 1 : 0);
-    }
-
+    // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         if (kv_alloc_ && !no_alloc) {
             // Use external allocator's buffer for stream mode

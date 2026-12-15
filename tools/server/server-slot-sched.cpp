@@ -349,8 +349,16 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
+// Short client tag for selection logs: first 8 chars of the prompt_cache_key (UUID prefix
+// is enough to join with the arrival line), or "(none)" for key-less conversations.
+static std::string sched_key_tag(const server_task & task) {
+    return task.prompt_cache_key.empty() ? std::string("(none)") : task.prompt_cache_key.substr(0, 8);
+}
+
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task,
         const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * cache) const {
+
+    const std::string key_tag = sched_key_tag(task);
 
     const server_slot_info * ret = nullptr;
 
@@ -403,7 +411,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 return p;
             }
 
-            SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
+            SLT_INF(*ret, "selected for task %d: pinned by request (key=%s)\n", task.id, key_tag.c_str());
         }
     }
 
@@ -438,7 +446,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             if (slot.prompt->n_tokens() > 0) {
-                SLT_INF(slot, "selected slot #%d by prompt_cache_key, n_tokens = %d\n", slot.id, (int) slot.prompt->n_tokens());
+                SLT_INF(slot, "selected for task %d: key owner (key=%s, cached=%d)\n",
+                        task.id, key_tag.c_str(), (int) slot.prompt->n_tokens());
 
                 if (pc_instr_enabled()) {
                     SRV_INF("PCACHE_KEY slot=%d key=%s\n", slot.id, task.prompt_cache_key.c_str());
@@ -469,7 +478,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
         // nothing to restore either: an empty tagged slot at least reserves the conversation a home
         if (!key_matched_slot && key_state == nullptr && key_slot_empty != nullptr) {
-            SLT_INF(*key_slot_empty, "%s", "selected empty slot by prompt_cache_key\n");
+            SLT_INF(*key_slot_empty, "selected for task %d: empty slot by key (key=%s)\n",
+                    task.id, key_tag.c_str());
 
             if (pc_instr_enabled()) {
                 SRV_INF("PCACHE_KEY slot=%d key=%s\n", key_slot_empty->id, task.prompt_cache_key.c_str());
@@ -590,8 +600,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             if (is_all) {
                 ret = &slot; // early winner: the conversation is already in live memory
-                SLT_INF(slot, "selected slot %d (ALL): prompt=%zu, slot=%zu, match=%zu\n",
-                        slot.id, task.tokens.size(), tokens.size(), lcp_len);
+                SLT_INF(slot, "selected for task %d: full match (key=%s, prompt=%zu, matched=%zu)\n",
+                        task.id, key_tag.c_str(), task.tokens.size(), lcp_len);
                 early_winner = true;
                 break;
             }
@@ -605,8 +615,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // the task waited (incident 2026-12-11).
             if (task.grace_row == slot.id && qualified && lcp_len * 2 >= task.tokens.size()) {
                 ret = &slot;
-                SLT_INF(slot, "selected slot %d (GRACE): prompt=%zu, slot=%zu, match=%zu - parked task returns to its row\n",
-                        slot.id, task.tokens.size(), tokens.size(), lcp_len);
+                SLT_INF(slot, "selected for task %d: parked return (key=%s, prompt=%zu, matched=%zu)\n",
+                        task.id, key_tag.c_str(), task.tokens.size(), lcp_len);
                 early_winner = true;
                 break;
             }
@@ -747,8 +757,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         ret = get_free_slot_infos(slots, 1, -1).empty() ? nullptr : get_free_slot_infos(slots, 1, -1)[0];
 
         if (ret != nullptr) {
-            SLT_INF(*ret, "selected slot %d for cache restore, n_tokens = %d, t_last = %" PRId64 "\n",
-                    ret->id, (int) ret->prompt->n_tokens(), ret->t_last_used);
+            SLT_INF(*ret, "selected for task %d: cache restore (key=%s, matched=%zu)\n",
+                    task.id, key_tag.c_str(), cache_best.lcp);
 
             plan.id_slot     = ret->id;
             plan.update_cache = true;
@@ -767,8 +777,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         if (!free_slots.empty()) {
             ret = free_slots[0];
 
-            SLT_INF(*ret, "selected slot %d by LRU (no match), n_tokens = %d, t_last = %" PRId64 "\n",
-                    ret->id, (int) ret->prompt->n_tokens(), ret->t_last_used);
+            SLT_INF(*ret, "selected for task %d: LRU no match (key=%s, displaced=%d)\n",
+                    task.id, key_tag.c_str(), (int) ret->prompt->n_tokens());
 
             plan.id_slot      = ret->id;
             plan.update_cache = use_cache && !ret->prompt->tokens.empty();
