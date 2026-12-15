@@ -3555,6 +3555,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
+                        LLAMA_LOG_INFO("%s: creating hybrid_idx memory with kv_alloc=%p kv_alloc_idx=%p\n", 
+                            __func__, kv_alloc, kv_alloc_idx);
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
