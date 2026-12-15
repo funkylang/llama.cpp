@@ -624,6 +624,13 @@ bool llama_stream_pool_allocator::stage_resize(uint32_t cells) {
             all_ok = false;
         }
     }
+    if (!all_ok) {
+        // All-or-nothing staging: drop the buffers that did stage successfully,
+        // otherwise they stay allocated (never committed, never released) and each
+        // failed grow leaks its per-device share.
+        LLAMA_LOG_WARN("stream-pool-kv: staging resize to %u cells failed on at least one device — aborting staged buffers\n", cells);
+        stage_abort();
+    }
     return all_ok;
 }
 

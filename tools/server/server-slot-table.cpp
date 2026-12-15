@@ -261,6 +261,21 @@ void server_slot_table::finish_or_stop(int id_row) {
     cv_release_.notify_all();
 }
 
+void server_slot_table::clear_reservation(int id_row) {
+    GGML_ASSERT((size_t)id_row < rows_.size());
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    auto & r = rows_[id_row];
+    if (r.status != ROW_IDLE) {
+        SRV_WRN("slot_table: clear_reservation(row %d): row busy — reservation kept\n", id_row);
+        return;
+    }
+    if (!r.prompt_cache_key.empty()) {
+        r.prompt_cache_key.clear();
+        SRV_INF("slot_table: row %d -> IDLE (reservation dropped: KV evicted)\n", id_row);
+    }
+}
+
 size_t server_slot_table::slots_used() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return std::count_if(rows_.begin(), rows_.end(), [](const row & r) { return r.is_busy(); });

@@ -262,12 +262,25 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 // cell-for-cell aligned (Qwen4's graph builder asserts this). The base-class
 // version would only grow mem_attn, leaving mem_idx behind.
 bool llama_memory_hybrid_idx::kv_grow_if_needed(uint32_t n_cells) {
+    // Remember the attention side's capacity so a failed idx grow can roll it back:
+    // a half-grown pair (attn > idx) poisons the cache — every later graph build
+    // hits the cell-for-cell assert in the model, even for unrelated tasks.
+    const uint32_t attn_cells_before = llama_memory_hybrid::get_kv_allocated_cells();
+
     if (!llama_memory_hybrid::kv_grow_if_needed(n_cells)) {
         return false; // attention side failed or has no external buffers
     }
 
     if (mem_idx && !mem_idx->kv_grow_if_needed(n_cells)) {
         LLAMA_LOG_ERROR("%s: indexer cache failed to grow in lockstep with attention\n", __func__);
+        // Roll the attention side back to its pre-call capacity so both caches stay
+        // aligned. resize_kv takes an exact target; the 2-chunk shrink gate lives in
+        // kv_grow_if_needed, not here, so this rollback is unconditional.
+        if (!llama_memory_hybrid::get_mem_attn()->resize_kv(attn_cells_before)) {
+            LLAMA_LOG_ERROR("%s: ROLLBACK of attention cache to %u cells FAILED — "
+                            "cache left inconsistent, slot must not be used\n",
+                            __func__, attn_cells_before);
+        }
         return false;
     }
 

@@ -257,6 +257,17 @@ public:
     // Total bytes currently allocated across all device regions
     size_t total_bytes() const;
 
+    // Sum of the per-device bytes-per-cell contributions: what ONE additional cell
+    // row costs in total across all devices. Model-derived, identical for every
+    // slot's pools; used by the server's VRAM precheck to size growth requests.
+    uint64_t bytes_per_cell_total() const {
+        uint64_t total = 0;
+        for (const auto & [buft, dev_state] : devices_) {
+            total += dev_state.config.bytes_per_cell;
+        }
+        return total;
+    }
+
     // ---- Staged grow pass-throughs (for layout-aware KV migration by llama_kv_cache) ----
     // Stage a larger allocation on every device (both old+new buffers stay live). True on success
     // (or already large enough). Consumer checks has_staged(buft) to see if a stage is pending.

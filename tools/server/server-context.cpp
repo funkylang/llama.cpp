@@ -1177,9 +1177,48 @@ static int server_eviction_tier(const server_slot & slot, int32_t rr_next_index,
     return 40;
 }
 
-// Find the best eviction candidate using tiered policy
+// Eviction support: actually free a slot's stream backing so VRAM is reclaimed.
+// release() alone keeps the KV as a conversation-key reservation and reclaims
+// nothing — the eviction cascade was structurally incapable of evicting.
+// Teardown order mirrors destroy():
+// free each memory first (it references its allocators' device buffers), then
+// release the allocators (destructors log [KV-FREE] per device). The stream stays
+// logically alive: the next bind recreates the backing lazily via
+// stream_pool_ensure_slot_backing; with the row reservation dropped by the caller,
+// re-prefill is cold.
+static void stream_release_slot_backing(stream_mode_state & sp, int i_slot) {
+    if (i_slot < 0 || i_slot >= (int32_t)sp.slot_memories.size()) {
+        return;
+    }
+    if (sp.slot_memories[i_slot]) {
+        llama_memory_free(sp.slot_memories[i_slot]);
+        sp.slot_memories[i_slot] = nullptr;
+    }
+    sp.allocators[i_slot].reset(); // frees the pool's device buffers
+
+    if (i_slot < (int32_t)sp.slot_memories_dft.size()) {
+        if (sp.slot_memories_dft[i_slot]) {
+            llama_memory_free(sp.slot_memories_dft[i_slot]);
+            sp.slot_memories_dft[i_slot] = nullptr;
+        }
+        sp.allocators_dft[i_slot].reset();
+    }
+
+    // indexer pools belong to the same slot; their memories were freed above
+    if (i_slot < (int32_t)sp.allocators_idx.size()) {
+        sp.allocators_idx[i_slot].reset();
+    }
+    if (i_slot < (int32_t)sp.allocators_dft_idx.size()) {
+        sp.allocators_dft_idx[i_slot].reset();
+    }
+}
+
+// Find the best eviction candidate using tiered policy. Slots that are focused or
+// bound right now (sched_current / active_slot) are never candidates: their memory
+// is live in a context and freeing it would dangle.
 static int server_find_eviction_candidate(const std::vector<server_slot> & slots,
-                                          int32_t rr_next_index) {
+                                          int32_t rr_next_index,
+                                          const stream_mode_state & sp) {
     if (slots.empty()) {
         return -1;
     }
@@ -1191,6 +1230,12 @@ static int server_find_eviction_candidate(const std::vector<server_slot> & slots
 
     for (size_t i = 0; i < slots.size(); ++i) {
         const auto & slot = slots[i];
+
+        // live-bound protection: the focused slot and whatever memory is currently
+        // bound to the contexts must not be freed under a running decode
+        if (slot.id == sp.sched_current || slot.id == sp.active_slot) {
+            continue;
+        }
 
         // Victim protection: a row holding an active grace-wait reservation, or a stream that
         // was just stopped and immediately re-acquired, must not be evicted - the handover is
@@ -3573,11 +3618,36 @@ private:
                     // If not, trigger eviction cascade based on tiered eviction policy.
                     //
                     if (sp.enabled && plan.id_slot >= 0) {
-                        // Calculate approximate VRAM needed for this task's stream
-                        // Using cells_required * bytes_per_cell as approximation
+                        // Calculate VRAM needed for this task's stream from the REAL
+                        // bytes-per-cell of the live pool configs (model-derived, identical
+                        // across slots), summed over all four pools that grow in lockstep.
+                        // The previous hardcoded 256 B/cell underestimated reality ~80x on
+                        // Qwen4 (main alone: 20480 B/cell), so the precheck passed vacuously
+                        // and the eviction cascade never fired before a real OOM.
                         const uint32_t cells_needed = stream_pool_required_cells(task.n_tokens());
-                        // Assume ~256 bytes per cell for now - will refine based on model
-                        const size_t bytes_needed = static_cast<size_t>(cells_needed) * 256;
+
+                        uint64_t bytes_per_cell_total = 0;
+                        const auto first_live_bpc = [](const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocs) -> uint64_t {
+                            for (const auto & a : allocs) {
+                                if (a) {
+                                    return a->bytes_per_cell_total();
+                                }
+                            }
+                            return 0;
+                        };
+                        bytes_per_cell_total += first_live_bpc(sp.allocators);
+                        bytes_per_cell_total += first_live_bpc(sp.allocators_idx);
+                        bytes_per_cell_total += first_live_bpc(sp.allocators_dft);
+                        bytes_per_cell_total += first_live_bpc(sp.allocators_dft_idx);
+
+                        // No pool created yet (very first task after startup): nothing to
+                        // measure from; fall back to the old estimate. A failed grow is then
+                        // caught cleanly by the pre_decode refusal path.
+                        if (bytes_per_cell_total == 0) {
+                            bytes_per_cell_total = 256;
+                        }
+
+                        const size_t bytes_needed = static_cast<size_t>(cells_needed) * bytes_per_cell_total;
 
                         const float ratio = params_base.keep_free_ratio;
 
@@ -3590,21 +3660,34 @@ private:
 
                             while (!server_check_vram_available(ratio, bytes_needed) && attempts < max_attempts) {
                                 // Find best eviction candidate
-                                const int eviction_idx = server_find_eviction_candidate(slots, sp.rr_next);
+                                const int eviction_idx = server_find_eviction_candidate(slots, sp.rr_next, sp);
 
                                 if (eviction_idx < 0 || eviction_idx >= static_cast<int>(slots.size())) {
                                     SRV_WRN("stream: no more eviction candidates for task %d\n", id_task);
                                     break;
                                 }
 
-                                const auto & victim = slots[eviction_idx];
+                                auto & victim = slots[eviction_idx];
                                 SRV_INF("stream: evicting slot %d (tier=%d) for task %d\n",
                                        eviction_idx,
                                        server_eviction_tier(victim, sp.rr_next, static_cast<int32_t>(slots.size())),
                                        id_task);
 
-                                // Release the victim slot's resources
-                                slots[eviction_idx].release();
+                                // Actually reclaim the victim's VRAM. release() alone keeps
+                                // its KV as a conversation-key reservation and reclaims nothing.
+                                // Free the stream backing ([KV-FREE] markers), drop the row
+                                // reservation so a later keyed request re-prefills cold, and
+                                // clear the slot's token history — it referenced the freed
+                                // cells. A victim that is still processing gets its normal
+                                // release first.
+                                if (victim.is_processing()) {
+                                    victim.release();
+                                }
+                                stream_release_slot_backing(sp, victim.id);
+                                if (victim.slot_table) {
+                                    victim.slot_table->clear_reservation(victim.id);
+                                }
+                                victim.prompt_clear();
 
                                 ++attempts;
                             }
@@ -4980,7 +5063,14 @@ private:
 
                                 if (!ok) {
                                     SLT_WRN(slot, "stream: failed to pre-allocate KV capacity of %u cells\n", n_required);
-                                    // Fail fast - we cannot safely continue with insufficient capacity
+                                    // Refuse the task outright. Returning alone is NOT enough:
+                                    // the slot state already advanced to PROCESSING_PROMPT, so
+                                    // the next round would skip this capacity check entirely and
+                                    // evaluate on insufficient (possibly half-grown) capacity.
+                                    // The client sees the overload error and requeues, per the
+                                    // established growth-refusal semantics.
+                                    send_error(slot, "stream overload: KV capacity exhausted", ERROR_TYPE_SERVER_OVERLOADED);
+                                    slot.release();
                                     add_ok = false;
                                     return;
                                 }

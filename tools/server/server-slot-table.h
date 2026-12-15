@@ -179,6 +179,12 @@ public:
     // a DIVERGENCE warning (release without a launch is a caller bug).
     void finish_or_stop(int id_row);
 
+    // Eviction support (stream mode): drop an IDLE row's key reservation because
+    // its KV backing was freed — a later keyed request must re-prefill cold instead
+    // of reclaiming warm state that no longer exists. A busy row keeps its reservation
+    // (warning logged): eviction only frees idle streams' VRAM.
+    void clear_reservation(int id_row);
+
     // ------------------------------------------------------------------
     // load query (read-only; for The Director)
     // ------------------------------------------------------------------

@@ -5491,7 +5491,10 @@ bool llama_memory_ensure_kv_capacity(llama_context * ctx, llama_memory_t mem, ui
 
     // A reallocation (grow or shrink) relocates every KV tensor and frees the old
     // buffer; cached graphs still hold views of the old addresses, so drop them.
-    if (ok && mem_i->get_kv_allocated_cells() != cells_before) {
+    // Invalidation also runs on failure: a failed lockstep grow may have grown and
+    // then rolled back (or partially relocated), so tensor addresses can differ from
+    // the cached views even when the cell count ends up unchanged.
+    if (!ok || mem_i->get_kv_allocated_cells() != cells_before) {
         ctx->invalidate_graph_caches();
     }
 
