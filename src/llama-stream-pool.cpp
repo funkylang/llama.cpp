@@ -539,6 +539,14 @@ bool llama_stream_pool_allocator::ensure_cells(uint32_t cells) {
 ggml_backend_buffer_t llama_stream_pool_allocator::get_buffer(ggml_backend_buffer_type_t buft) {
     auto it = devices_.find(buft);
     if (it == devices_.end()) {
+        // fork debug: dump the name match against every device we DO have, to expose
+        // any buffer-type pointer instability (same logical device, different pointer).
+        const char * want = buft ? ggml_backend_buft_name(buft) : "(null)";
+        for (const auto & [kbuft, dstate] : devices_) {
+            LLAMA_LOG_WARN( "stream-pool-kv: get_buffer MISS wanted=%s ptr=%p have=%s ptr=%p\n",
+                            want, (void *) buft,
+                            ggml_backend_buft_name(kbuft), (void *) kbuft);
+        }
         return nullptr; // Unknown device type
     }
 
