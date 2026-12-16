@@ -390,6 +390,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     bool early_winner = false;
 
+    // warm tokens the winning row already holds for this task (filled at selection,
+    // copied into the plan below). -1 = nothing known to be warm.
+    int warm_len = -1;
+
     if (task.id_slot != -1 && !slots.empty()) {
         // note: allow id_slot to be out of bounds (wrap around)
         const int id_slot = task.id_slot % slots.size();
@@ -603,6 +607,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 SLT_INF(slot, "selected for task %d: full match (key=%s, prompt=%zu, matched=%zu)\n",
                         task.id, key_tag.c_str(), task.tokens.size(), lcp_len);
                 early_winner = true;
+
+                warm_len = (int) lcp_len; // warm resume: the row already holds these tokens
                 break;
             }
 
@@ -618,6 +624,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 SLT_INF(slot, "selected for task %d: parked return (key=%s, prompt=%zu, matched=%zu)\n",
                         task.id, key_tag.c_str(), task.tokens.size(), lcp_len);
                 early_winner = true;
+
+                warm_len = (int) lcp_len; // the parked row holds exactly this match
                 break;
             }
 
@@ -794,12 +802,20 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         // early winner: an ALL match or a pinned slot, the state continues in place
         plan.id_slot = ret->id;
 
+        // a pinned/key-owner attach with no LCP computed above still holds warm state:
+        // the row's existing tokens are reusable (selection matched by identity, not content)
+        if (warm_len < 0 && ret->prompt->n_tokens() > 0) {
+            warm_len = (int) std::min<size_t>(ret->prompt->n_tokens(), task.tokens.size());
+        }
+
         if (ret->prompt->n_tokens() > 0) {
             // this conversation's state is already here - sharing would double-restore it
             plan.share_ckpt = nullptr;
             plan.share_from = -1;
         }
     }
+
+    plan.warm_len = warm_len;
 
     // Grace-wait decision (the decode-loop caller owns the 100ms deadline): park on
     // a still-decoding row when it is strictly better than what we were about to take.

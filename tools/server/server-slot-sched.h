@@ -142,6 +142,12 @@ struct server_slot_plan {
     // LCP of the incoming prompt vs the selected cache entry, for PCACHE_HIT logging only; -1 when none
     int matched_len = -1;
 
+    // warm tokens the target row already holds for this task (full-match / key-owner paths).
+    // unlike matched_len (prompt-cache accounting), this is populated on every attach path
+    // and is what the VRAM precheck subtracts from a cold allocation: a warm resume needs
+    // (n_tokens - warm) cells, not n_tokens. -1 when nothing is known to be warm.
+    int warm_len = -1;
+
     // prefix sharing (2026-11-28 Phase 2): restore this live row's checkpoint into the
     // fresh slot before its prompt is processed - the owner row keeps it untouched.
     // null when no sharing applies; shared_ptr so the state survives even if the

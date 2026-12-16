@@ -1685,6 +1685,12 @@ uint32_t llama_kv_cache::get_allocated_cells() const {
     return allocated_cells_;
 }
 
+// rows-per-stream capacity: allocated_cells_ IS the row count for this cache
+// (the pool's TOTAL stream-cells are allocated_cells_ x n_stream - see resize_kv).
+uint32_t llama_kv_cache::get_kv_rows_allocated() const {
+    return get_allocated_cells();
+}
+
 uint32_t llama_kv_cache::get_n_seq_max() const {
     return n_seq_max;
 }

@@ -5477,6 +5477,17 @@ void llama_memory_free(llama_memory_t mem) {
     delete mem;
 }
 
+// fork stream: allocated KV capacity of 'mem' in ROWS PER STREAM - the unit
+// stream_pool_required_cells()-style sizing uses. Distinct from the pool's TOTAL
+// stream-cells (rows x n_stream): the marginal VRAM precheck must never mix them.
+uint32_t llama_memory_kv_rows_allocated(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    return static_cast<llama_memory_i *>(mem)->get_kv_rows_allocated();
+}
+
 bool llama_memory_ensure_kv_capacity(llama_context * ctx, llama_memory_t mem, uint32_t n_cells) {
     if (!mem || !ctx) {
         return false;

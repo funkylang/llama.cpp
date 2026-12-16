@@ -195,6 +195,13 @@ struct llama_memory_i {
     // that do not track dynamic cell allocation.
     virtual uint32_t get_kv_allocated_cells() const { return 0; }
 
+    // fork stream (marginal precheck, concepts/stream-admission-realloc-concept.txt item 1):
+    // allocated capacity in ROWS PER STREAM - the unit stream_pool_required_cells() uses.
+    // Distinct from get_kv_allocated_cells(), which for multi-stream memories reports TOTAL
+    // stream-cells (rows x n_stream); mixing the two is the bd4555119 unit-bug class.
+    // For single-stream caches (stream mode) the two coincide.
+    virtual uint32_t get_kv_rows_allocated() const { return get_kv_allocated_cells(); }
+
     // fork stream test helper: relocate this memory's externally-allocated KV pool into a
     // fresh same-size buffer (one contiguous copy per device) and re-point every tensor at the
     // identical offsets. No shape or stride changes. The old region is retained, not freed, so a

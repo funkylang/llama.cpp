@@ -176,6 +176,11 @@ struct server_task {
     int id_target = -1;
     int id_slot   = -1;
 
+    // stream admission (2026-12-16 incident): how many tokens of this task's prompt the
+    // target row already holds warm (plan.warm_len at selection). Carried to launch so
+    // the row can record what its KV covers and the eviction search can protect it.
+    int admit_warm_len = -1;
+
     // grace wait on a busy row (decode loop scheduling): the row whose STOP we are
     // waiting for, and its deadline in ggml_time_ms(); -1 when not waiting.
     int      grace_row      = -1;

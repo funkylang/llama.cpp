@@ -225,6 +225,9 @@ public:
     // Get current allocated capacity in cells (tokens) - same as get_size() but more explicit for dynamic resizing
     uint32_t get_allocated_cells() const;
 
+    // fork stream: rows-per-stream capacity (allocated_cells_ is exactly that unit)
+    uint32_t get_kv_rows_allocated() const override;
+
     // fork stream: reconcile KV capacity in chunk units (the allocation multiple is
     // one physical reallocation). Grow whenever needed; shrink when it frees at least
     // TWO chunks — a 1-chunk saving would pay the same realloc to save too little.

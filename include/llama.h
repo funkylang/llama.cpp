@@ -635,6 +635,12 @@ extern "C" {
     LLAMA_API void               llama_memory_free(llama_memory_t mem);
 
     // Multi-slot KV cache management
+    // Allocated KV capacity of 'mem' in ROWS PER STREAM (the unit prompt-sizing uses).
+    // NOT the pool's total stream-cells (rows x n_stream) - the marginal VRAM precheck
+    // must never mix the two units. 0 for memories without dynamic cell tracking.
+    LLAMA_API uint32_t         llama_memory_kv_rows_allocated(llama_memory_t mem);
+
+    // Multi-slot KV cache management
     // Ensure the memory has at least n_cells allocated for its KV cache. Grows in fixed 8K
     // cell chunks if needed (allocation multiple). For multi-slot external allocator memories,
     // this pre-allocates VRAM so a large prompt doesn't trigger on-demand growth mid-stream.

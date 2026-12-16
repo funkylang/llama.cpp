@@ -313,6 +313,14 @@ static bool server_check_vram_available(float keep_free_ratio, size_t bytes_need
                 (double)available_bytes / (1024.0 * 1024.0));
     }
 
+    // No GPU devices at all (CPU-only build/host): the VRAM question does not apply -
+    // host RAM is effectively unbounded here and the real growth refusal happens at
+    // the allocation site. Checking would fail every task vacuously on CPU agents.
+    if (n_devices_checked == 0) {
+        SRV_TRC("[VRAM-PRECHECK] no GPU devices: %zu bytes needed, check skipped (CPU-only)\n", bytes_needed);
+        return true;
+    }
+
     const bool fits = total_available_with_reserve >= bytes_needed;
 
     SRV_INF("[VRAM-PRECHECK] needed=%.2f MiB, available_with_reserve=%.2f MiB across %d devices (keep_free=%.3f): %s\n",
@@ -719,8 +727,21 @@ struct server_slot {
     // the slot lifecycle into the table for divergence checking only.
     server_slot_table * slot_table = nullptr;
 
+    // stream admission record (2026-12-16 incident, concepts/stream-admission-realloc-concept.txt):
+    // the task last launched into this row and how much of its prompt the warm KV already
+    // covers. The eviction candidate search protects a row whose reservation is exactly the
+    // match a waiting task needs - evicting it destroyed the warm state and forced a cold
+    // re-prefill loop in production. Cleared when the row's state goes (prompt_clear/reset).
+    int id_admit_task   = -1;
+    int id_admit_warm   = -1;
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
+
+        // the admission record dies with the task: a released row keeps its warm KV but is
+        // no longer "the row a waiting task matched" until a new task is launched into it.
+        id_admit_task = -1;
+        id_admit_warm = -1;
 
         spec_is_replay = false;
 
@@ -1216,9 +1237,17 @@ static void stream_release_slot_backing(stream_mode_state & sp, int i_slot) {
 // Find the best eviction candidate using tiered policy. Slots that are focused or
 // bound right now (sched_current / active_slot) are never candidates: their memory
 // is live in a context and freeing it would dangle.
+//
+// ADMISSION PROTECTION (concepts/stream-admission-realloc-concept.txt item 2): the row a
+// waiting task's plan matched/planned onto is NEVER a victim - evicting it destroys the
+// exact warm state the task resumes from (the 2026-12-16 prefill loop: the cascade evicted
+// the task's own match holder, forcing a cold re-prefill that timed out and looped).
+// When the only candidate would be the protected row, the search returns -1 and the
+// caller refuses with 503 + Retry-After: warm state survives, the retry re-attaches.
 static int server_find_eviction_candidate(const std::vector<server_slot> & slots,
                                           int32_t rr_next_index,
-                                          const stream_mode_state & sp) {
+                                          const stream_mode_state & sp,
+                                          int id_protected_slot = -1) {
     if (slots.empty()) {
         return -1;
     }
@@ -1234,6 +1263,13 @@ static int server_find_eviction_candidate(const std::vector<server_slot> & slots
         // live-bound protection: the focused slot and whatever memory is currently
         // bound to the contexts must not be freed under a running decode
         if (slot.id == sp.sched_current || slot.id == sp.active_slot) {
+            continue;
+        }
+
+        // admission protection: the row this task's plan matched/planned onto holds
+        // its warm state - evicting it would force the cold re-prefill loop
+        if (slot.id == id_protected_slot) {
+            SRV_INF("[EVICT-SKIP] stream %d skipped as victim: admission match holder for pending task\n", slot.id);
             continue;
         }
 
@@ -2595,6 +2631,13 @@ private:
             slot.slot_table->begin_decode(slot.id, slot.task->id, slot.task->prompt_cache_key);
         }
 
+        // record the stream admission decision (2026-12-16 incident): which task was
+        // launched into this row and how much of its prompt the warm KV already covers.
+        // read by the eviction candidate search to protect a resume's own match -
+        // clearing on release/reset ends the record when the row stops holding it.
+        slot.id_admit_task   = slot.task->id;
+        slot.id_admit_warm   = slot.task->admit_warm_len;
+
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
         } else {
@@ -3612,6 +3655,11 @@ private:
 
                     auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
+                    // carry the selection's warm-state knowledge to launch: the row records
+                    // what its KV already covers (id_admit_warm) so the eviction search can
+                    // protect a resume's own match instead of destroying it.
+                    task.admit_warm_len = plan.warm_len;
+
                     //
                     // VRAM pre-check for stream mode (concepts/new-scheduler-design.txt):
                     // Verify enough VRAM is available before committing to this allocation.
@@ -3647,7 +3695,47 @@ private:
                             bytes_per_cell_total = 256;
                         }
 
-                        const size_t bytes_needed = static_cast<size_t>(cells_needed) * bytes_per_cell_total;
+                        // MARGINAL NEED (concepts/stream-admission-realloc-concept.txt item 1):
+                        // a task whose warm state already lives on the target row needs only
+                        // the cells BEYOND what the row holds - not the whole allocation again.
+                        // The prefill loop of 2026-12-16 started exactly here: a full-match
+                        // resume (755712 of 834K tokens warm) was charged cold, failed the
+                        // check by 1.5 GB and evicted its own match holder.
+                        // UNITS: cells_needed / id_admit_warm are rows-per-stream; the pool
+                        // reports TOTAL stream-cells (rows x n_stream), so have_rows comes
+                        // from the memory handle's row-unit accessor, never from the allocator.
+                        size_t bytes_needed = static_cast<size_t>(cells_needed) * bytes_per_cell_total;
+
+                        const int id_slot_plan = plan.id_slot;
+                        const bool warm_known  = plan.warm_len >= 0 &&
+                                id_slot_plan >= 0 && id_slot_plan < (int) slots.size() &&
+                                id_slot_plan < (int) sp.slot_memories.size();
+
+                        if (warm_known && sp.slot_memories[id_slot_plan]) {
+                            // rows the row must hold for the FULL request vs what it already holds
+                            const uint32_t need_rows_all = stream_pool_required_cells(task.n_tokens());
+                            const uint32_t have_rows     = llama_memory_kv_rows_allocated(sp.slot_memories[id_slot_plan]);
+
+                            // chunk-round the COLD remainder too: a warm row holding 755712 of
+                            // 834K tokens still needs the cold tail's chunk-aligned allocation.
+                            const int warm_tokens = std::min(plan.warm_len, task.n_tokens());
+                            const int cold_tokens = std::max(0, task.n_tokens() - warm_tokens);
+
+                            if (have_rows >= need_rows_all) {
+                                // the warm row already covers the whole request: nothing new
+                                bytes_needed = 0;
+                            } else {
+                                const uint32_t need_cold = stream_pool_required_cells((uint32_t) cold_tokens);
+                                const uint32_t marginal  = need_cold > have_rows ? need_cold - have_rows : 0;
+                                bytes_needed = static_cast<size_t>(marginal) * bytes_per_cell_total;
+                            }
+
+                            LOG_INF("[VRAM-PRECHECK] task %d: marginal=%zu MiB (full=%.2f MiB, row %d holds %u/%u rows, warm=%d tokens): %s\n",
+                                    id_task, bytes_needed / (1024 * 1024),
+                                    (double) cells_needed * bytes_per_cell_total / (1024.0 * 1024.0),
+                                    id_slot_plan, have_rows, need_rows_all, warm_tokens,
+                                    bytes_needed == 0 ? "warm-resume, no growth" : "marginal");
+                        }
 
                         const float ratio = params_base.keep_free_ratio;
 
@@ -3659,8 +3747,12 @@ private:
                             const int max_attempts = static_cast<int>(slots.size());
 
                             while (!server_check_vram_available(ratio, bytes_needed) && attempts < max_attempts) {
-                                // Find best eviction candidate
-                                const int eviction_idx = server_find_eviction_candidate(slots, sp.rr_next, sp);
+                                // Find best eviction candidate. The task's own planned row is
+                                // protected: evicting it would destroy the warm state this very
+                                // task resumes from (2026-12-16 prefill loop). When nothing else
+                                // is evictable, the search returns -1 and the refusal path below
+                                // 503s the task - warm state survives, retry re-attaches.
+                                const int eviction_idx = server_find_eviction_candidate(slots, sp.rr_next, sp, plan.id_slot);
 
                                 if (eviction_idx < 0 || eviction_idx >= static_cast<int>(slots.size())) {
                                     SRV_WRN("stream: no more eviction candidates for task %d\n", id_task);
