@@ -78,6 +78,15 @@ public:
     // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
     void pop_deferred_task(int id_slot);
 
+    // Re-offer KEYLESS deferred tasks whose grace-wait deadline has expired. Promotion
+    // happens only on slot release (pop_deferred_task), so a keyless waiter parked on a
+    // busy row that never stops within its 100ms window would otherwise sit in
+    // queue_tasks_deferred forever and never reach the fallback-admission path of
+    // process_single_task. Keyed waiters are NOT swept: they belong to their owner's row
+    // and are promoted by that row's STOP sweep (re-offering them only causes re-park).
+    // Called from the decode loop each pass; returns the number of tasks re-queued.
+    int  promote_due_deferred_tasks(int64_t now_ms);
+
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
     // the server then stays awake until the caller calls release_inflight()

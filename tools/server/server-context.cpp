@@ -1364,6 +1364,12 @@ static void stream_release_slot_backing(stream_mode_state & sp, int i_slot) {
 // the task's own match holder, forcing a cold re-prefill that timed out and looped).
 // When the only candidate would be the protected row, the search returns -1 and the
 // caller refuses with 503 + Retry-After: warm state survives, the retry re-attaches.
+//
+// HARD LIVE-WORK PROTECTION (2026-12-16 cascade-warm-destruction incident): a stream with
+// live work (tier 100) is NEVER a victim - not even as last resort. Evicting it destroys
+// in-flight prefill/generation progress, the exact opposite of the liveness contract. When
+// only tier-100 streams remain the search returns -1 and the caller refuses with 503 +
+// Retry-After: the generating streams keep working, the new task waits its turn.
 static int server_find_eviction_candidate(const std::vector<server_slot> & slots,
                                           int32_t rr_next_index,
                                           const stream_mode_state & sp,
@@ -1420,6 +1426,16 @@ static int server_find_eviction_candidate(const std::vector<server_slot> & slots
         }
 
         const int tier = server_eviction_tier(slot, rr_next_index, n_slots);
+
+        // HARD live-work protection (2026-12-16 cascade-warm-destruction incident): tier 100
+        // streams are mid-prefill or generating - evicting one destroys its in-flight work.
+        // The tier function's own contract says "never evict"; with every other candidate
+        // exhausted the old code degraded to least-worst and picked one anyway. Skip it:
+        // when nothing else is left the search returns -1 and the caller 503s the newcomer.
+        if (tier >= 100) {
+            SRV_INF("[EVICT-SKIP] stream %d skipped as victim: live work in progress (tier=%d)\n", slot.id, tier);
+            continue;
+        }
 
         if (tier < best_tier) {
             best_tier = tier;
@@ -3783,6 +3799,75 @@ private:
 
                     auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
+                    //
+                    // ORDERING (2026-12-16 cascade incident): this deferral runs BEFORE the VRAM
+                    // pre-check below. A task with wait_row >= 0 parks and re-queues; running the
+                    // admission machinery first would destructively evict for a cold fallback that
+                    // never happens - after the STOP sweep, re-selection warm-resumes (marginal=0).
+                    // The expired-window case falls through to the pre-check with plan.wait_row
+                    // already accepted as busy.
+                    //
+                    // grace wait: the best content match is a row still decoding. We park on it
+                    // for a short window - the steering close for such a row arrives within
+                    // milliseconds of this request and its STOP handover reuses the warm KV.
+                    // A second concurrent request on the same row is a client-side duplicate:
+                    // reject it instead of queueing it indefinitely.
+                    //
+                    constexpr int64_t GRACE_WAIT_MS = 100;
+
+                    if (plan.wait_row >= 0 && slot_table) {
+                        const int64_t now = ggml_time_ms();
+                        // a keyed task holds the row's waiter seat; a refusal is a same-key
+                        // duplicate and gets rejected. Keyless waiters track the window in
+                        // their own fields only - no identity, no rejection.
+                        const bool keyed = !task.prompt_cache_key.empty();
+
+                        if (task.grace_row != plan.wait_row) {
+                            // first interest in this row (or moved): leave the old seat, if any,
+                            // and park here with a fresh window. A keyed request whose owner is
+                            // busy must live on that row; a keyless one parks only when its best
+                            // match beats everything attachable (select already decided that).
+                            if (task.grace_row >= 0 && keyed) {
+                                slot_table->release_waiter(task.grace_row, task.id);
+                            }
+                            task.grace_row      = plan.wait_row;
+                            task.grace_until_ms = now + GRACE_WAIT_MS;
+
+                            if (keyed && !slot_table->reserve_waiter(plan.wait_row, task.id)) {
+                                send_error(task, "another request for this conversation is already queued - client error", ERROR_TYPE_INVALID_REQUEST);
+                                break; // drop the task
+                            }
+                            SRV_DBG("grace wait on row %d (keyed=%d), defer task, id_task = %d\n", plan.wait_row, keyed ? 1 : 0, id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        } else if (now >= task.grace_until_ms) {
+                            // same row, window over: give up the seat and fall through to the
+                            // plan's fallback (a keyed request re-parks instead, see below).
+                            // Reachable for keyless tasks via promote_due_deferred_tasks()
+                            // (which clears grace_until_ms so this branch fires on re-offer);
+                            // keyed waiters are promoted by their owner's STOP sweep instead.
+                            if (keyed) {
+                                slot_table->release_waiter(task.grace_row, task.id);
+                                if (!slot_table->reserve_waiter(plan.wait_row, task.id)) {
+                                    send_error(task, "another request for this conversation is already queued - client error", ERROR_TYPE_INVALID_REQUEST);
+                                    break; // drop the task
+                                }
+                            }
+                            SRV_INF("grace wait on row %d expired%s, id_task = %d\n",
+                                    plan.wait_row, keyed ? ", keyed task re-parked" : ", taking fallback", id_task);
+                            if (keyed) {
+                                queue_tasks.defer(std::move(task));
+                                break;
+                            }
+                        } else {
+                            // still inside the window on the same row: keep waiting
+                            SRV_DBG("grace wait active on row %d, defer task, id_task = %d\n", plan.wait_row, id_task);
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                    }
+
+                    //
                     // carry the selection's warm-state knowledge to launch: the row records
                     // what its KV already covers (id_admit_warm) so the eviction search can
                     // protect a resume's own match instead of destroying it.
@@ -3792,6 +3877,9 @@ private:
                     // VRAM pre-check for stream mode (concepts/new-scheduler-design.txt):
                     // Verify enough VRAM is available before committing to this allocation.
                     // If not, trigger eviction cascade based on tiered eviction policy.
+                    //
+                    // Runs only for tasks that were NOT deferred above: deferral has no VRAM
+                    // side effects, admission does (2026-12-16 cascade incident).
                     //
                     if (sp.enabled && plan.id_slot >= 0) {
                         // Calculate VRAM needed for this task's stream from the REAL
@@ -3975,64 +4063,6 @@ private:
                             }
                         }
                     }
-                    //
-                    // grace wait: the best content match is a row still decoding. We park on it
-                    // for a short window - the steering close for such a row arrives within
-                    // milliseconds of this request and its STOP handover reuses the warm KV.
-                    // A second concurrent request on the same row is a client-side duplicate:
-                    // reject it instead of queueing it indefinitely.
-                    //
-                    constexpr int64_t GRACE_WAIT_MS = 100;
-
-                    if (plan.wait_row >= 0 && slot_table) {
-                        const int64_t now = ggml_time_ms();
-                        // a keyed task holds the row's waiter seat; a refusal is a same-key
-                        // duplicate and gets rejected. Keyless waiters track the window in
-                        // their own fields only - no identity, no rejection.
-                        const bool keyed = !task.prompt_cache_key.empty();
-
-                        if (task.grace_row != plan.wait_row) {
-                            // first interest in this row (or moved): leave the old seat, if any,
-                            // and park here with a fresh window. A keyed request whose owner is
-                            // busy must live on that row; a keyless one parks only when its best
-                            // match beats everything attachable (select already decided that).
-                            if (task.grace_row >= 0 && keyed) {
-                                slot_table->release_waiter(task.grace_row, task.id);
-                            }
-                            task.grace_row      = plan.wait_row;
-                            task.grace_until_ms = now + GRACE_WAIT_MS;
-
-                            if (keyed && !slot_table->reserve_waiter(plan.wait_row, task.id)) {
-                                send_error(task, "another request for this conversation is already queued - client error", ERROR_TYPE_INVALID_REQUEST);
-                                break; // drop the task
-                            }
-                            SRV_DBG("grace wait on row %d (keyed=%d), defer task, id_task = %d\n", plan.wait_row, keyed ? 1 : 0, id_task);
-                            queue_tasks.defer(std::move(task));
-                            break;
-                        } else if (now >= task.grace_until_ms) {
-                            // same row, window over: give up the seat and fall through to the
-                            // plan's fallback (a keyed request re-parks instead, see below)
-                            if (keyed) {
-                                slot_table->release_waiter(task.grace_row, task.id);
-                                if (!slot_table->reserve_waiter(plan.wait_row, task.id)) {
-                                    send_error(task, "another request for this conversation is already queued - client error", ERROR_TYPE_INVALID_REQUEST);
-                                    break; // drop the task
-                                }
-                            }
-                            SRV_DBG("grace wait on row %d expired%s, id_task = %d\n",
-                                    plan.wait_row, keyed ? ", keyed task re-parked" : ", taking fallback", id_task);
-                            if (keyed) {
-                                queue_tasks.defer(std::move(task));
-                                break;
-                            }
-                        } else {
-                            // still inside the window on the same row: keep waiting
-                            SRV_DBG("grace wait active on row %d, defer task, id_task = %d\n", plan.wait_row, id_task);
-                            queue_tasks.defer(std::move(task));
-                            break;
-                        }
-                    }
-
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
                     //
@@ -4676,6 +4706,12 @@ private:
                 }
             }
         }
+
+        // Re-offer grace waiters whose 100ms window expired while their row stayed busy.
+        // Promotion happens only on slot release (pop_deferred_task), so without this
+        // sweep an expired keyless waiter would sit in queue_tasks_deferred forever and
+        // never reach the fallback-admission path of process_single_task.
+        queue_tasks.promote_due_deferred_tasks(ggml_time_ms());
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop

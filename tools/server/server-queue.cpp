@@ -110,6 +110,39 @@ void server_queue::defer_capacity(server_task && task) {
     on_defer_capacity_rejected(std::move(task), "admission queue full");
 }
 
+int server_queue::promote_due_deferred_tasks(int64_t now_ms) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    int n_promoted = 0;
+    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
+        // deadline-driven re-offer: promotion happens ONLY on slot release, so a keyless
+        // waiter parked on a busy row that never stops within its window would sit in
+        // queue_tasks_deferred forever. Keyed waiters are NOT swept here: they must stay
+        // on their owner's row and are promoted by that row's STOP sweep - re-offering a
+        // keyed waiter whose window "expired" would only make it re-park (select()
+        // re-decides), a pointless round trip.
+        const bool keyless = it->prompt_cache_key.empty();
+        if (keyless && it->grace_until_ms > 0 && now_ms >= it->grace_until_ms) {
+            QUE_INF("grace window expired, re-offer keyless task %d (row %d), id_task = %d\n",
+                    it->id, it->grace_row, it->id);
+            // clear the deadline: on re-offer process_single_task's expiry branch fires
+            // (grace_until_ms = -1 makes it trivially true), releases the keyed seat if any
+            // and falls through to fallback admission. The task must not be swept again;
+            // a re-park sets a fresh window.
+            it->grace_until_ms = -1;
+            queue_tasks.emplace_front(std::move(*it));
+            it = queue_tasks_deferred.erase(it);
+            ++n_promoted;
+        } else {
+            ++it;
+        }
+    }
+    if (n_promoted > 0) {
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+    return n_promoted;
+}
+
 void server_queue::expire_deferred_capacity_waits() {
     if (deferred_capacity_timeout_ms <= 0) {
         return; // timeout disabled
