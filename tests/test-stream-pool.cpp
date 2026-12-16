@@ -1,6 +1,6 @@
 // CPU unit test for llama_stream_pool_buffer (stream pool non-VMM allocator).
-// Verifies allocation rounding, data preservation across grow_to, pointer behaviour,
-// and usage tracking on the CPU backend.
+// Verifies allocation rounding, the staged-resize contract (exact match = no stage,
+// commit/abort semantics), and the Tier-2 detour primitive round-trip on the CPU backend.
 
 #include "../src/llama-stream-pool.h"
 #include <ggml-backend.h>
@@ -44,89 +44,69 @@ int main() {
         CHECK(kv.base() != nullptr, "base() non-null after alloc");
         CHECK(kv.cells_allocated() == 8, "alloc rounds 5 -> 8 cells (multiple of 8)");
         CHECK(kv.bytes_allocated() == 8u * bytes_per_cell, "bytes_allocated matches cells*cell_size");
-        CHECK(kv.cells_used() == 0, "cells_used starts at 0");
     }
 
-    // ---- Test 2: grow_to preserves data (Tier 1 path) ----
-    {
-        llama_stream_pool_buffer kv(buft, cfg, "test");
-        CHECK(kv.alloc(8), "alloc(8) ok");
-        uint8_t * p0 = (uint8_t *) kv.base();
-
-        // fill a known pattern into 4 used cells and mark them used
-        kv.set_cells_used(4);
-        fill_pattern(p0, kv.bytes_used(), /*salt=*/3);
-
-        void * old_base = kv.base();
-        CHECK(kv.grow_to(16), "grow_to(16) succeeds");
-        // capacity should now be 16 cells
-        CHECK(kv.cells_allocated() == 16, "cells_allocated is 16 after grow_to(16)");
-        // pointer may move (realloc); if it did, data must have been copied
-        void * new_base = kv.base();
-
-        uint8_t * np = (uint8_t *) new_base;
-        bool preserved = true;
-        for (size_t i = 0; i < kv.bytes_used(); i++) {
-            if (np[i] != (uint8_t)(3 + i * 7u)) { preserved = false; break; }
-        }
-        CHECK(preserved, "grow_to(16) preserves existing data pattern");
-        (void) old_base;
-    }
-
-    // ---- Test 3: grow_to that already fits is a no-op (no realloc, stable pointer) ----
+    // ---- Test 2: stage_resize to the exact current size stages nothing ----
     {
         llama_stream_pool_buffer kv(buft, cfg, "test");
         CHECK(kv.alloc(16), "alloc(16) ok");
-        kv.set_cells_used(4);
-        fill_pattern((uint8_t *) kv.base(), kv.bytes_used(), 9);
+        fill_pattern((uint8_t *) kv.base(), kv.bytes_allocated(), 9);
         void * before = kv.base();
 
-        bool ok = kv.grow_to(10);  // 10 < 16 capacity, already fits
-        CHECK(ok, "grow_to(10) within existing capacity succeeds");
-        CHECK(kv.base() == before, "pointer unchanged when already fitting (no realloc)");
-        CHECK(kv.cells_allocated() == 16, "capacity unchanged on no-op grow");
+        // 10 rounds up to 16 == cells_allocated_: no stage, stable pointer
+        CHECK(kv.stage_resize(10), "stage_resize(10) within capacity succeeds");
+        CHECK(!kv.has_staged(), "exact match stages nothing");
+        CHECK(kv.base() == before, "pointer unchanged on exact-match stage_resize");
+        CHECK(kv.cells_allocated() == 16, "capacity unchanged on exact-match stage_resize");
     }
 
-    // ---- Test 4: repeated growth with data integrity each step ----
+    // ---- Test 3: stage_resize to a larger size stages a replacement; commit promotes ----
     {
         llama_stream_pool_buffer kv(buft, cfg, "test");
-        CHECK(kv.alloc(8), "alloc(8) ok for multi-growth test");
-        // keep 2 cells of meaningful data alive across several grows
-        kv.set_cells_used(2);
-        fill_pattern((uint8_t *) kv.base(), kv.bytes_used(), 42);
+        CHECK(kv.alloc(8), "alloc(8) ok");
+        fill_pattern((uint8_t *) kv.base(), kv.bytes_allocated(), 5);
 
-        bool all_ok = true;
-        all_ok &= kv.grow_to(8);   // fits (8<=8) no-op
-        all_ok &= kv.grow_to(9);   // ->16, realloc
-        all_ok &= kv.grow_to(30);  // ->32, realloc
-        all_ok &= kv.grow_to(40);  // ->40, realloc
-        CHECK(all_ok, "successive grow_to calls all succeed");
+        CHECK(kv.stage_resize(12), "stage_resize(12) succeeds (rounds to 16)");
+        CHECK(kv.has_staged(), "a stage is pending after growing stage_resize");
+        CHECK(kv.cells_allocated() == 8, "capacity unchanged while the stage is pending");
+
+        // the consumer (resize_kv) migrates data old->new itself; mimic a minimal copy here
+        CHECK(kv.copy_range(kv.staged_buffer(), kv.base_new(), kv.buffer(), kv.base(), kv.bytes_allocated()),
+              "copy_range migrates the live bytes into the staged region");
+        CHECK(kv.grow_staged_commit(), "commit promotes the staged buffer");
+        CHECK(kv.cells_allocated() == 16, "capacity is 16 after commit");
+        CHECK(!kv.has_staged(), "no stage pending after commit");
 
         uint8_t * np = (uint8_t *) kv.base();
         bool preserved = true;
-        for (size_t i = 0; i < kv.bytes_used(); i++) {
-            if (np[i] != (uint8_t)(42 + i * 7u)) { preserved = false; break; }
+        for (size_t i = 0; i < 8u * bytes_per_cell; i++) {
+            if (np[i] != (uint8_t)(5 + i * 7u)) { preserved = false; break; }
         }
-        CHECK(preserved, "seed data still intact after multiple grows");
-        CHECK(kv.cells_allocated() == 40, "final capacity is 40 cells");
+        CHECK(preserved, "migrated data intact at the same offsets after commit");
     }
 
-    // ---- Test 5: bytes_used reflects set_cells_used ----
+    // ---- Test 4: abort drops the staged buffer, keeps the live one ----
     {
         llama_stream_pool_buffer kv(buft, cfg, "test");
-        CHECK(kv.alloc(8), "alloc ok");
-        kv.set_cells_used(3);
-        CHECK(kv.bytes_used() == 3u * bytes_per_cell, "bytes_used == 3*cell_size after set_cells_used(3)");
+        CHECK(kv.alloc(8), "alloc(8) ok");
+        void * before = kv.base();
+
+        CHECK(kv.stage_resize(16), "stage_resize(16) succeeds");
+        CHECK(kv.has_staged(), "stage pending");
+        kv.grow_staged_abort();
+        CHECK(!kv.has_staged(), "abort clears the stage");
+        CHECK(kv.base() == before, "abort keeps the live region");
+        CHECK(kv.cells_allocated() == 8, "capacity unchanged after abort");
     }
 
-    // ---- Test 6: alloc with zero config fails gracefully ----
+    // ---- Test 5: alloc with zero config fails gracefully ----
     {
         llama_stream_pool_buffer kv(buft, cfg, "test");
         bool ok = kv.alloc(0);
         CHECK(!ok, "alloc(0) returns false");
     }
 
-    // ---- Test 7: Tier-2 detour primitives (D8 round-trip on the CPU backend) ----
+    // ---- Test 6: Tier-2 detour primitives (D8 round-trip on the CPU backend) ----
     // evacuate -> detour_stage (frees old, stages larger) -> restore_staged -> commit.
     // Verifies the primitive sequence resize_kv uses when a device cannot stage Tier-1,
     // including the commit guard for an already-freed old region.

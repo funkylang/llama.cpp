@@ -16,11 +16,12 @@ static constexpr uint32_t LLAMA_STREAM_POOL_MIN_CELLS = 8192;
 // stream-mode KV buffer (non-VMM variant)
 //
 // Owns a single dynamically-sized device buffer for ONE slot's KV cache.
-// The buffer is allocated on demand and grown in fixed multiples; reallocation
-// preserves existing data via a two-tier strategy:
-//   - Tier 1: alloc a new larger buffer while the old still exists, copy old->new, free old
-//   - Tier 2 (fallback when Tier 1 cannot fit): evacuate used bytes to host RAM, free old,
-//           alloc new, copy back
+// The buffer is allocated on demand and grown in fixed multiples. Reallocation runs through
+// the staged path (llama_kv_cache::resize_kv migrates the data layout-aware):
+//   - Tier 1: stage a new larger buffer while the old still exists, migrate old->new, commit
+//   - Tier 2 detour (per-buffer-ram-detour-concept.txt): when Tier 1 does not fit on a
+//     device, evacuate the live rows to host RAM, free old, alloc new, restore as one H2D
+//     block — see detour_stage()/evacuate()/restore_staged()/detour_rollback()
 //
 // Backend-portable: works with any ggml backend buffer type (CPU, CUDA, HIP, ...).
 // Data movement uses memcpy on the CPU backend and ggml tensor primitives elsewhere.
@@ -60,11 +61,6 @@ public:
     // returns false if the backend cannot satisfy the request.
     bool alloc(uint32_t cells);
 
-    // grow so that at least 'cells' tokens fit (rounded up to the allocation multiple).
-    // existing data is preserved. returns false only if even CPU evacuation could not
-    // provide the new size (effectively out of memory).
-    bool grow_to(uint32_t cells);
-
     // resize so exactly 'cells' tokens fit (rounded up to the allocation multiple).
     // Works for both grow and shrink: stages a buffer of the new rounded size, preserving
     // existing data. Returns true on success or if already at the requested size.
@@ -75,7 +71,7 @@ public:
     // old one). The caller evacuates the live data to host FIRST, then calls detour_stage():
     // the old region is freed and a replacement buffer staged — it fits now that the old is
     // gone. The buffer then flows through the normal staged machinery (pass-1 relocation,
-    // pass-2 ops, commit); the caller supplies the data with H2D write_back instead of D2D
+    // pass-2 ops, commit); the caller supplies the data with restore_staged() instead of D2D
     // copy ops. Returns false when even the post-evacuation allocation fails — a true
     // failure: the object is left EMPTY (old freed) and the caller must abort the resize.
     bool detour_stage(uint32_t cells);
@@ -95,11 +91,6 @@ public:
     // capacity in cells and bytes of the current allocation
     uint32_t cells_allocated() const { return cells_allocated_; }
     size_t   bytes_allocated() const { return size_t(cells_allocated_) * config_.bytes_per_cell; }
-
-    // how many cells are actually in use right now (bytes_used = cells_used * bytes_per_cell)
-    void     set_cells_used(uint32_t n) { cells_used_ = n; }
-    uint32_t cells_used() const { return cells_used_; }
-    size_t   bytes_used() const { return size_t(cells_used_) * config_.bytes_per_cell; }
 
     // get the current backend buffer handle (for tensor placement)
     ggml_backend_buffer_t buffer() const { return buffer_; }
@@ -185,14 +176,8 @@ private:
     void *                retained_base_  = nullptr;
     uint64_t              retained_bytes_ = 0;
 
-    // copy n_bytes from one region to another; CPU uses memcpy, GPU wraps as temp tensors
-    bool move_data(ggml_backend_buffer_t src_buf, void * src_base,
-                   ggml_backend_buffer_t dst_buf, void * dst_base,
-                   uint64_t n_bytes);
-
     // device<->host raw transfers used by the Tier-2 evacuation path (CPU = memcpy)
     bool read_back(void * dev_base, uint8_t * host, uint64_t n_bytes);
-    bool write_back(const uint8_t * host, void * dev_base, uint64_t n_bytes);
 
     ggml_backend_buffer_type_t buft_;
     llama_stream_pool_config config_;
@@ -204,7 +189,6 @@ private:
     void * base_ = nullptr;                   // its base pointer (stable until grow/alloc)
 
     uint32_t cells_allocated_ = 0;            // capacity of the current allocation
-    uint32_t cells_used_ = 0;                 // live tokens stored so far
 
     // set by detour_stage(): the old region was freed before the new one was allocated and
     // the data is restored from host staging instead of a D2D copy (Tier-2 detour, D8).
@@ -272,11 +256,6 @@ public:
     // Allocate initial regions for all devices based on their config's initial_cells.
     // Returns false if any allocation fails.
     bool alloc_initial();
-
-    // Grow all device buffers so they can each hold at least 'cells' tokens.
-    // Each device's region is sized as (cells * that_device's bytes_per_cell).
-    // Preserves existing data. Returns false only on OOM in Tier-2 evacuation.
-    bool ensure_cells(uint32_t cells);
 
     // Get the current buffer for a device (allocates if needed)
     ggml_backend_buffer_t get_buffer(ggml_backend_buffer_type_t buft);

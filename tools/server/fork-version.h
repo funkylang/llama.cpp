@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-16 18:46:38 Tier-2 RAM detour for stream-pool reallocation"
+#define FORK_VERSION "2026-12-16 18:52:34 Remove dead grow_to Tier-2 and ensure_cells"
