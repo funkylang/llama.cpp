@@ -3676,10 +3676,8 @@ private:
                                 // Actually reclaim the victim's VRAM. release() alone keeps
                                 // its KV as a conversation-key reservation and reclaims nothing.
                                 // Free the stream backing ([KV-FREE] markers), drop the row
-                                // reservation so a later keyed request re-prefills cold, and
-                                // clear the slot's token history — it referenced the freed
-                                // cells. A victim that is still processing gets its normal
-                                // release first.
+                                // reservation so a later keyed request re-prefills cold. A
+                                // victim that is still processing gets its normal release first.
                                 if (victim.is_processing()) {
                                     victim.release();
                                 }
@@ -3687,7 +3685,15 @@ private:
                                 if (victim.slot_table) {
                                     victim.slot_table->clear_reservation(victim.id);
                                 }
-                                victim.prompt_clear();
+                                // Token-history-only clear: prompt_clear() would run seq_rm
+                                // through the slot's common_memory wrapper, which resolves to
+                                // the CONTEXT'S ACTIVE memory — for a non-focused victim that
+                                // is another live slot's pool, and in stream mode every slot
+                                // shares seq 0. That wipes an unrelated conversation's warm
+                                // KV (observed 2026-12-16: pos_min==-1 abort on the next
+                                // full-match task). The victim's cells die with its freed
+                                // pool; only the stale token state needs dropping here.
+                                victim.prompt.clear();
 
                                 ++attempts;
                             }
