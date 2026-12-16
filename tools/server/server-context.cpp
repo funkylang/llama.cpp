@@ -333,6 +333,100 @@ static bool server_check_vram_available(float keep_free_ratio, size_t bytes_need
     return fits;
 }
 
+// Per-device VRAM fit for a stream-pool grow (per-buffer-ram-detour-concept.txt D5/D7).
+//
+// The aggregate check above cannot see per-device scarcity: a grow OOMs when ONE device
+// cannot hold its share of the new region even though the total free across devices looks
+// sufficient (observed 2026-12-16: ROCm1 needed 7.5 GB for its main-pool share). This
+// check prices every (pool, device) pair individually:
+//
+//   - Pools resize sequentially; during pool P's staging, P's FULL new region must fit on
+//     every device it spans — the old region stays resident until commit. After the commit
+//     the net consumption is only the marginal rows (need - have), which is what later
+//     pools still see as free.
+//   - Within one pool the devices stage together and commit all-or-nothing: if ANY device
+//     of the pool is short, the pool does not resize and nothing is deducted for it.
+//   - CPU-resident pairs are skipped (host RAM is not the contended resource — same guard
+//     as the aggregate check).
+struct server_vram_fit {
+    bool        all_fit  = true; // every resizing pool fits on every device it spans
+    std::string failures;        // one line per short pair, for the log
+};
+
+static server_vram_fit server_check_vram_per_device(
+        float keep_free_ratio,
+        uint32_t need_rows,  // chunk-rounded rows the pools must reach (prompt + headroom)
+        uint32_t have_rows,  // rows currently allocated (pools are designed to move in lockstep)
+        const std::vector<std::pair<const char *, const llama_stream_pool_allocator *>> & pools) {
+
+    server_vram_fit res;
+
+    if (need_rows <= have_rows) {
+        return res; // nothing resizes: warm resume, no growth
+    }
+
+    const float ratio       = std::max(0.0f, keep_free_ratio);
+    const uint64_t marginal = uint64_t(need_rows) - have_rows;
+
+    // remaining usable free VRAM per GPU device (keep-free reserve applied)
+    std::map<ggml_backend_dev_t, size_t> free_rem;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        const auto & dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        size_t free_bytes, total_bytes;
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        free_rem[dev] = static_cast<size_t>(static_cast<float>(free_bytes) * (1.0f - ratio));
+    }
+
+    for (const auto & [pool_name, alloc] : pools) {
+        if (!alloc) {
+            continue;
+        }
+        const auto dev_bpcs = alloc->device_bytes_per_cell();
+
+        // pass 1: does EVERY device of this pool have room for its FULL new region?
+        bool pool_ok = true;
+        for (const auto & [buft, bpc] : dev_bpcs) {
+            const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            const auto it_free = free_rem.find(dev);
+            if (it_free == free_rem.end()) {
+                continue; // CPU-resident: host RAM, not a VRAM constraint
+            }
+            const uint64_t required = uint64_t(need_rows) * bpc;
+            if (it_free->second < required) {
+                pool_ok = false;
+                char buf[256];
+                snprintf(buf, sizeof(buf),
+                        "  %s on %s: new region needs %.0f MiB, only %.0f MiB available (keep_free=%.3f)\n",
+                        pool_name, ggml_backend_dev_name(dev),
+                        (double)required / (1024.0 * 1024.0),
+                        (double)it_free->second / (1024.0 * 1024.0),
+                        ratio);
+                res.failures += buf;
+            }
+        }
+
+        // pass 2: the pool commits only when all of its devices fit; net consumption is
+        // then the marginal rows alone (the old regions are freed at commit).
+        if (pool_ok) {
+            for (const auto & [buft, bpc] : dev_bpcs) {
+                const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                const auto it_free = free_rem.find(dev);
+                if (it_free == free_rem.end()) {
+                    continue;
+                }
+                it_free->second -= static_cast<size_t>(marginal * bpc);
+            }
+        } else {
+            res.all_fit = false; // failed stage allocates nothing: no deduction for this pool
+        }
+    }
+
+    return res;
+}
+
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
@@ -3695,7 +3789,8 @@ private:
                             bytes_per_cell_total = 256;
                         }
 
-                        // MARGINAL NEED (concepts/stream-admission-realloc-concept.txt item 1):
+                        // MARGINAL NEED (concepts/stream-admission-realloc-concept.txt item 1,
+                        // refined by per-buffer-ram-detour-concept.txt D5):
                         // a task whose warm state already lives on the target row needs only
                         // the cells BEYOND what the row holds - not the whole allocation again.
                         // The prefill loop of 2026-12-16 started exactly here: a full-match
@@ -3711,10 +3806,28 @@ private:
                                 id_slot_plan >= 0 && id_slot_plan < (int) slots.size() &&
                                 id_slot_plan < (int) sp.slot_memories.size();
 
+                        // Per-device model (D5/D7): price every (pool, device) pair of the
+                        // planned slot's pools individually. Used whenever the slot has a
+                        // backing; the aggregate check below stays the fallback for the first
+                        // task on a slot (pools are created lazily at bind time).
+                        std::vector<std::pair<const char *, const llama_stream_pool_allocator *>> grow_pools;
+                        uint32_t have_rows = 0;
+                        bool per_device_mode = false;
+
                         if (warm_known && sp.slot_memories[id_slot_plan]) {
-                            // rows the row must hold for the FULL request vs what it already holds
-                            const uint32_t need_rows_all = stream_pool_required_cells(task.n_tokens());
-                            const uint32_t have_rows     = llama_memory_kv_rows_allocated(sp.slot_memories[id_slot_plan]);
+                            have_rows = llama_memory_kv_rows_allocated(sp.slot_memories[id_slot_plan]);
+
+                            const auto alloc_at = [](const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & v, size_t i)
+                                    -> const llama_stream_pool_allocator * {
+                                return i < v.size() ? v[i].get() : nullptr;
+                            };
+                            grow_pools = {
+                                { "main",      alloc_at(sp.allocators,        (size_t) id_slot_plan) },
+                                { "main-idx",  alloc_at(sp.allocators_idx,    (size_t) id_slot_plan) },
+                                { "draft",     alloc_at(sp.allocators_dft,    (size_t) id_slot_plan) },
+                                { "draft-idx", alloc_at(sp.allocators_dft_idx,(size_t) id_slot_plan) },
+                            };
+                            per_device_mode = true;
 
                             // The pool must hold the ENTIRE prompt (warm + cold + headroom);
                             // warm tokens reduce COMPUTE cost, not MEMORY capacity. The true
@@ -3724,27 +3837,36 @@ private:
                             // while the row was actually one chunk short — the admission
                             // path then OOM'd trying to grow it.)
                             const int warm_tokens = std::min(plan.warm_len, task.n_tokens());
-
-                            const uint32_t marginal = need_rows_all > have_rows ? need_rows_all - have_rows : 0;
+                            const uint32_t marginal = cells_needed > have_rows ? cells_needed - have_rows : 0;
                             bytes_needed = static_cast<size_t>(marginal) * bytes_per_cell_total;
 
                             LOG_INF("[VRAM-PRECHECK] task %d: marginal=%zu MiB (full=%.2f MiB, row %d holds %u/%u rows, warm=%d tokens): %s\n",
                                     id_task, bytes_needed / (1024 * 1024),
                                     (double) cells_needed * bytes_per_cell_total / (1024.0 * 1024.0),
-                                    id_slot_plan, have_rows, need_rows_all, warm_tokens,
+                                    id_slot_plan, have_rows, cells_needed, warm_tokens,
                                     bytes_needed == 0 ? "warm-resume, no growth" : "marginal");
                         }
 
                         const float ratio = params_base.keep_free_ratio;
 
-                        if (!server_check_vram_available(ratio, bytes_needed)) {
-                            SRV_WRN("stream: VRAM pre-check failed for task %d, attempting eviction...\n", id_task);
+                        // One fit evaluation: per-device when the slot's pools exist,
+                        // aggregate otherwise. Re-queried after every eviction (free VRAM moves).
+                        auto vram_fits = [&]() -> server_vram_fit {
+                            if (per_device_mode) {
+                                return server_check_vram_per_device(ratio, cells_needed, have_rows, grow_pools);
+                            }
+                            return { server_check_vram_available(ratio, bytes_needed), "" };
+                        };
+
+                        auto fit0 = vram_fits();
+                        if (!fit0.all_fit) {
+                            SRV_WRN("stream: VRAM pre-check failed for task %d, attempting eviction...\n%s", id_task, fit0.failures.c_str());
 
                             // Find and evict candidates using tiered policy
                             int attempts = 0;
                             const int max_attempts = static_cast<int>(slots.size());
 
-                            while (!server_check_vram_available(ratio, bytes_needed) && attempts < max_attempts) {
+                            while (!vram_fits().all_fit && attempts < max_attempts) {
                                 // Find best eviction candidate. The task's own planned row is
                                 // protected: evicting it would destroy the warm state this very
                                 // task resumes from (2026-12-16 prefill loop). When nothing else
@@ -3788,11 +3910,13 @@ private:
                                 ++attempts;
                             }
 
-                            if (!server_check_vram_available(ratio, bytes_needed)) {
+                            auto fit_final = vram_fits();
+                            if (!fit_final.all_fit) {
                                 // growth refusal (case 2): even after evicting every candidate the
                                 // server cannot create more space. Reject the task; the client is
                                 // expected to requeue when it sees the overload error.
-                                LOG_INF("[KV-GROW-REFUSED] task %d: VRAM exhausted after eviction attempts (%zu bytes needed)\n", id_task, bytes_needed);
+                                LOG_INF("[KV-GROW-REFUSED] task %d: VRAM exhausted after eviction attempts (need %u rows, have %u)\n%s",
+                                        id_task, cells_needed, have_rows, fit_final.failures.c_str());
                                 send_error(task, "stream overload: KV capacity exhausted", ERROR_TYPE_SERVER_OVERLOADED);
                                 break; // drop the task
                             } else {

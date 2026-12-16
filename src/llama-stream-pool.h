@@ -268,6 +268,18 @@ public:
         return total;
     }
 
+    // Per-device breakdown of the same data (per-buffer-ram-detour-concept.txt D5):
+    // one entry per device this pool spans, in buft order. The server's per-device
+    // precheck prices each (buffer, device) pair individually instead of one aggregate.
+    std::vector<std::pair<ggml_backend_buffer_type_t, uint64_t>> device_bytes_per_cell() const {
+        std::vector<std::pair<ggml_backend_buffer_type_t, uint64_t>> res;
+        res.reserve(devices_.size());
+        for (const auto & [buft, dev_state] : devices_) {
+            res.emplace_back(buft, dev_state.config.bytes_per_cell);
+        }
+        return res;
+    }
+
     // ---- Staged grow pass-throughs (for layout-aware KV migration by llama_kv_cache) ----
     // Stage a larger allocation on every device (both old+new buffers stay live). True on success
     // (or already large enough). Consumer checks has_staged(buft) to see if a stage is pending.

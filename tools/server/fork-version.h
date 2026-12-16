@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-16 17:55:28 Fix precheck formula and draft-lockstep from the 17:30 production log"
+#define FORK_VERSION "2026-12-16 18:03:57 Per-device VRAM precheck for stream-pool growth"
