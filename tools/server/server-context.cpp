@@ -3716,19 +3716,17 @@ private:
                             const uint32_t need_rows_all = stream_pool_required_cells(task.n_tokens());
                             const uint32_t have_rows     = llama_memory_kv_rows_allocated(sp.slot_memories[id_slot_plan]);
 
-                            // chunk-round the COLD remainder too: a warm row holding 755712 of
-                            // 834K tokens still needs the cold tail's chunk-aligned allocation.
+                            // The pool must hold the ENTIRE prompt (warm + cold + headroom);
+                            // warm tokens reduce COMPUTE cost, not MEMORY capacity. The true
+                            // marginal is simply the capacity shortfall, chunk-aligned.
+                            // (2026-12-16 production bug: a previous version compared the
+                            // cold tail's chunk size to have_rows and concluded "no growth"
+                            // while the row was actually one chunk short — the admission
+                            // path then OOM'd trying to grow it.)
                             const int warm_tokens = std::min(plan.warm_len, task.n_tokens());
-                            const int cold_tokens = std::max(0, task.n_tokens() - warm_tokens);
 
-                            if (have_rows >= need_rows_all) {
-                                // the warm row already covers the whole request: nothing new
-                                bytes_needed = 0;
-                            } else {
-                                const uint32_t need_cold = stream_pool_required_cells((uint32_t) cold_tokens);
-                                const uint32_t marginal  = need_cold > have_rows ? need_cold - have_rows : 0;
-                                bytes_needed = static_cast<size_t>(marginal) * bytes_per_cell_total;
-                            }
+                            const uint32_t marginal = need_rows_all > have_rows ? need_rows_all - have_rows : 0;
+                            bytes_needed = static_cast<size_t>(marginal) * bytes_per_cell_total;
 
                             LOG_INF("[VRAM-PRECHECK] task %d: marginal=%zu MiB (full=%.2f MiB, row %d holds %u/%u rows, warm=%d tokens): %s\n",
                                     id_task, bytes_needed / (1024 * 1024),
@@ -5153,10 +5151,16 @@ private:
                                 // same way via the context's decode path.
                                 bool ok = llama_memory_ensure_kv_capacity(slot.ctx_tgt, slot_mem, n_required);
 
-                                if (!sp.slot_memories_dft.empty() &&
+                                // Lockstep invariant: the draft pools may only grow when the
+                                // main pools reached the required capacity. Growing draft while
+                                // main failed lets draft run AHEAD of main — its extra chunk sits
+                                // on the same devices and steals exactly the VRAM main's grow
+                                // needs (observed 2026-12-16: main OOM'd on ROCm1/2, draft then
+                                // grew one chunk ahead on ROCm2, making every retry harder).
+                                if (ok && !sp.slot_memories_dft.empty() &&
                                     sp.sched_current < (int32_t)sp.slot_memories_dft.size() &&
                                     sp.slot_memories_dft[sp.sched_current]) {
-                                    ok = llama_memory_ensure_kv_capacity(ctx_dft, sp.slot_memories_dft[sp.sched_current], n_required) && ok;
+                                    ok = llama_memory_ensure_kv_capacity(ctx_dft, sp.slot_memories_dft[sp.sched_current], n_required);
                                 }
 
                                 if (!ok) {
