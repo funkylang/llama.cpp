@@ -333,6 +333,27 @@ static bool server_check_vram_available(float keep_free_ratio, size_t bytes_need
     return fits;
 }
 
+// Host RAM currently available to this process (MemAvailable, Linux). 0 when unknown —
+// callers treat "unknown" as "not coverable" so the decision falls back to the safe path.
+// First-pass gate input for the Tier-2 detour verdict (per-buffer-ram-detour-concept.txt
+// D5); the full --cache-ram budget accounting with prompt-cache eviction as the pressure
+// valve arrives with the startup-gate step (E).
+static size_t server_host_ram_available() {
+#if defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    std::string unit;
+    size_t kib = 0;
+    while (f >> key >> kib) {
+        std::getline(f, unit); // consume the rest of the line ("kB")
+        if (key == "MemAvailable:") {
+            return kib * 1024;
+        }
+    }
+#endif
+    return 0;
+}
+
 // Per-device VRAM fit for a stream-pool grow (per-buffer-ram-detour-concept.txt D5/D7).
 //
 // The aggregate check above cannot see per-device scarcity: a grow OOMs when ONE device
@@ -350,6 +371,7 @@ static bool server_check_vram_available(float keep_free_ratio, size_t bytes_need
 //     as the aggregate check).
 struct server_vram_fit {
     bool        all_fit  = true; // every resizing pool fits on every device it spans
+    size_t      shadow_bytes = 0; // live bytes the SHORT pairs would evacuate if they detour (host RAM need)
     std::string failures;        // one line per short pair, for the log
 };
 
@@ -405,6 +427,10 @@ static server_vram_fit server_check_vram_per_device(
                         (double)it_free->second / (1024.0 * 1024.0),
                         ratio);
                 res.failures += buf;
+                // Tier-2 detour candidate: this pair would evacuate its live rows to host.
+                // The evacuation range is the pool's current rows on this device (the same
+                // range resize_kv migrates), so the host shadow need is have_rows x bpc.
+                res.shadow_bytes += (size_t)have_rows * bpc;
             }
         }
 
@@ -1341,7 +1367,8 @@ static void stream_release_slot_backing(stream_mode_state & sp, int i_slot) {
 static int server_find_eviction_candidate(const std::vector<server_slot> & slots,
                                           int32_t rr_next_index,
                                           const stream_mode_state & sp,
-                                          int id_protected_slot = -1) {
+                                          int id_protected_slot = -1,
+                                          const std::vector<int> & skip_ids = {}) {
     if (slots.empty()) {
         return -1;
     }
@@ -1357,6 +1384,13 @@ static int server_find_eviction_candidate(const std::vector<server_slot> & slots
         // live-bound protection: the focused slot and whatever memory is currently
         // bound to the contexts must not be freed under a running decode
         if (slot.id == sp.sched_current || slot.id == sp.active_slot) {
+            continue;
+        }
+
+        // already-evicted this cascade pass: re-evicting an emptied row frees nothing and
+        // would burn every attempt on the same victim (observed 2026-12-16: the loop evicted
+        // one slot five times while other candidates went untried)
+        if (std::find(skip_ids.begin(), skip_ids.end(), slot.id) != skip_ids.end()) {
             continue;
         }
 
@@ -3855,16 +3889,32 @@ private:
                             if (per_device_mode) {
                                 return server_check_vram_per_device(ratio, cells_needed, have_rows, grow_pools);
                             }
-                            return { server_check_vram_available(ratio, bytes_needed), "" };
+                            // Aggregate mode (no backing yet): no detour verdict — a fresh pool
+                            // has nothing to evacuate; a VRAM shortfall here is a real refusal.
+                            return { server_check_vram_available(ratio, bytes_needed), 0, "" };
                         };
 
                         auto fit0 = vram_fits();
-                        if (!fit0.all_fit) {
+                        if (!fit0.all_fit && per_device_mode && fit0.shadow_bytes > 0 &&
+                                server_host_ram_available() >= fit0.shadow_bytes) {
+                            // D5 middle verdict: VRAM is short for the Tier-1 staging of some
+                            // (pool, device) pairs, but host RAM can cover their detour shadows.
+                            // Admit WITHOUT evicting anyone — resize_kv evacuates the short
+                            // pairs through system RAM and restores them in place. Destroying
+                            // another stream's warm state to avoid a few-hundred-ms PCIe detour
+                            // would be the wrong trade (liveness contract: progress > warmth).
+                            SRV_INF("stream: task %d admitted with RAM detour expected: %.0f MiB host shadow for the short pairs\n%s",
+                                    id_task, (double) fit0.shadow_bytes / (1024.0 * 1024.0), fit0.failures.c_str());
+                        } else if (!fit0.all_fit) {
                             SRV_WRN("stream: VRAM pre-check failed for task %d, attempting eviction...\n%s", id_task, fit0.failures.c_str());
 
-                            // Find and evict candidates using tiered policy
+                            // Find and evict candidates using tiered policy. Each slot is
+                            // evicted at most once per cascade: re-evicting an already-emptied
+                            // row frees nothing (observed 2026-12-16 19:31: five passes burned
+                            // on one victim while others went untried).
                             int attempts = 0;
                             const int max_attempts = static_cast<int>(slots.size());
+                            std::vector<int> evicted_ids;
 
                             while (!vram_fits().all_fit && attempts < max_attempts) {
                                 // Find best eviction candidate. The task's own planned row is
@@ -3872,7 +3922,7 @@ private:
                                 // task resumes from (2026-12-16 prefill loop). When nothing else
                                 // is evictable, the search returns -1 and the refusal path below
                                 // 503s the task - warm state survives, retry re-attaches.
-                                const int eviction_idx = server_find_eviction_candidate(slots, sp.rr_next, sp, plan.id_slot);
+                                const int eviction_idx = server_find_eviction_candidate(slots, sp.rr_next, sp, plan.id_slot, evicted_ids);
 
                                 if (eviction_idx < 0 || eviction_idx >= static_cast<int>(slots.size())) {
                                     SRV_WRN("stream: no more eviction candidates for task %d\n", id_task);
@@ -3880,6 +3930,7 @@ private:
                                 }
 
                                 auto & victim = slots[eviction_idx];
+                                evicted_ids.push_back(victim.id);
                                 SRV_INF("stream: evicting slot %d (tier=%d) for task %d\n",
                                        eviction_idx,
                                        server_eviction_tier(victim, sp.rr_next, static_cast<int32_t>(slots.size())),

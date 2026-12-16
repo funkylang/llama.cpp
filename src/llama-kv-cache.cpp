@@ -1414,6 +1414,42 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
         std::vector<ptrdiff_t> detour_block_rel; // block's offset relative to the OLD region base
         char * detour_old_base = nullptr;      // old region base, captured before it is freed
 
+        // Rollback helper: restore the pre-detour state from the host staging — re-alloc a
+        // region of the old size, write every evacuated block back at its old relative offset,
+        // re-point storages + views. Valid any time after the evacuation filled detour_compact,
+        // whether detour_stage succeeded or failed. If even the re-allocation fails, the data
+        // exists ONLY in host staging and tensor pointers dangle — Tier A contract violation
+        // (per-buffer-ram-detour-concept.txt D6): report + abort.
+        auto detour_rollback_restore = [&](const char * why) {
+            auto * dev_buf = kv_alloc_->get_pool_buffer(buft);
+            void * const rb = dev_buf->detour_rollback(cur_cells);
+            if (!rb) {
+                LLAMA_LOG_ERROR("[CONTRACT-VIOLATION] %s: detour failed (%s) AND rollback re-allocation failed on %s — "
+                                "KV state exists only in host staging, tensors dangle. Less memory than certified.\n",
+                                __func__, why, ggml_backend_buft_name(buft));
+                GGML_ABORT("stream KV pool unrecoverable after failed detour + failed rollback");
+            }
+            for (size_t b = 0; b < detour_block_off.size(); ++b) {
+                std::memcpy(static_cast<char *>(rb) + detour_block_rel[b],
+                            detour_compact.data() + detour_block_off[b],
+                            (size_t)migrate_kv * storages[b / n_stream]->nb[1]);
+            }
+            // Re-point every storage tensor into the re-allocated region (old base may differ).
+            for (size_t i = 0; i < storages.size(); ++i) {
+                storages[i]->data = static_cast<char *>(rb) + (ptrdiff_t)(old_data_ptrs[i] - detour_old_base);
+            }
+            // Re-point the stream views at the re-pointed storages (same math as pass 1's view loop).
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
+                 t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (t->view_src == nullptr || ggml_nelements(t) == 0) {
+                    continue;
+                }
+                t->data = static_cast<char *>(t->view_src->data) + t->view_offs;
+            }
+            LLAMA_LOG_WARN("%s: detour rolled back on %s (%s) — pool restored from host staging, resize declined\n",
+                           __func__, ggml_backend_buft_name(buft), why);
+        };
+
         if (detour_dev) {
             auto * dev_buf = kv_alloc_->get_pool_buffer(buft); // live region still bound here
 
@@ -1421,7 +1457,16 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             for (ggml_tensor * t : storages) {
                 compact_bytes += (size_t)migrate_kv * t->nb[1] * n_stream;
             }
-            detour_compact.resize(compact_bytes);
+            try {
+                detour_compact.resize(compact_bytes);
+            } catch (const std::bad_alloc &) {
+                // Host RAM exhausted BEFORE anything was freed: the old region and the tensors
+                // are untouched — decline the resize cleanly.
+                LLAMA_LOG_ERROR("%s: resize_kv() detour host staging of %llu bytes FAILED (host RAM exhausted) — nothing freed, resize declined\n",
+                                __func__, (unsigned long long)compact_bytes);
+                all_ok = false;
+                continue;
+            }
             detour_block_off.reserve(storages.size() * n_stream);
             detour_block_rel.reserve(storages.size() * n_stream);
 
@@ -1460,44 +1505,16 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
 
             if (!dev_buf->detour_stage(target_cells)) {
                 // The old region is FREED and no replacement exists: roll back from the host
-                // staging — re-alloc the pre-detour size, restore every block at its old
-                // relative offset, re-point the tensors. The resize then fails cleanly with
-                // the pool exactly as it was; the task is refused, state survives.
-                void * const rb = dev_buf->detour_rollback(cur_cells);
-                if (!rb) {
-                    // Even the rollback re-allocation failed: the data exists ONLY in the host
-                    // staging and every tensor pointer dangles. This contradicts the startup
-                    // envelope — Tier A (per-buffer-ram-detour-concept.txt D6): report + abort.
-                    LLAMA_LOG_ERROR("[CONTRACT-VIOLATION] %s: detour failed AND rollback re-allocation failed on %s — "
-                                    "KV state exists only in host staging, tensors dangle. Less memory than certified.\n",
-                                    __func__, ggml_backend_buft_name(buft));
-                    GGML_ABORT("stream KV pool unrecoverable after failed detour + failed rollback");
-                }
-                for (size_t b = 0; b < detour_block_off.size(); ++b) {
-                    std::memcpy(static_cast<char *>(rb) + detour_block_rel[b],
-                                detour_compact.data() + detour_block_off[b],
-                                (size_t)migrate_kv * storages[b / n_stream]->nb[1]);
-                }
-                // Re-point every storage tensor into the re-allocated region (old base may differ).
-                for (size_t i = 0; i < storages.size(); ++i) {
-                    storages[i]->data = static_cast<char *>(rb) + (ptrdiff_t)(old_data_ptrs[i] - detour_old_base);
-                }
-                // Re-point the stream views at the re-pointed storages (same math as pass 1's view loop).
-                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
-                     t = ggml_get_next_tensor(ctx.get(), t)) {
-                    if (t->view_src == nullptr || ggml_nelements(t) == 0) {
-                        continue;
-                    }
-                    t->data = static_cast<char *>(t->view_src->data) + t->view_offs;
-                }
-                LLAMA_LOG_WARN("%s: detour rolled back on %s — pool restored from host staging, resize declined\n",
-                               __func__, ggml_backend_buft_name(buft));
+                // staging. The resize then fails cleanly with the pool exactly as it was;
+                // the task is refused, state survives.
+                detour_rollback_restore("post-evacuation allocation failed");
                 all_ok = false;
                 continue;
             }
             new_buf = kv_alloc_->buffer_new(buft); // the detour-staged replacement
             if (!new_buf) {
                 LLAMA_LOG_ERROR("%s: resize_kv() detour lost its staged buffer\n", __func__);
+                detour_rollback_restore("staged buffer lookup failed");
                 all_ok = false;
                 continue;
             }
@@ -1538,7 +1555,18 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
                 }
             }
 
-            std::vector<uint8_t> detour_expanded(span, 0); // gaps/tail: zeros — harmless, cleared below anyway
+            std::vector<uint8_t> detour_expanded;
+            try {
+                detour_expanded.resize(span, 0); // gaps/tail: zeros — harmless, cleared below anyway
+            } catch (const std::bad_alloc &) {
+                // Host RAM exhausted AFTER the old region was freed and the data evacuated:
+                // roll back from the compact staging; the resize then declines cleanly.
+                LLAMA_LOG_ERROR("%s: resize_kv() detour expanded staging of %llu bytes FAILED (host RAM exhausted) — rolling back\n",
+                                __func__, (unsigned long long)span);
+                detour_rollback_restore("expanded staging allocation failed");
+                all_ok = false;
+                continue;
+            }
             size_t src_off = 0;
             for (size_t i = 0; i < storages.size(); ++i) {
                 ggml_tensor * const t  = storages[i];
@@ -1556,6 +1584,7 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             auto * dev_buf = kv_alloc_->get_pool_buffer(buft);
             if (!dev_buf->restore_staged(detour_expanded.data(), new_base, span)) {
                 LLAMA_LOG_ERROR("%s: resize_kv() detour restore failed on device\n", __func__);
+                detour_rollback_restore("restore failed");
                 all_ok = false;
                 continue;
             }

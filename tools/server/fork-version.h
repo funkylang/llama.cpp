@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-16 18:52:34 Remove dead grow_to Tier-2 and ensure_cells"
+#define FORK_VERSION "2026-12-16 19:54:24 Detour-aware admission verdict; cascade no longer re-evicts one victim"
