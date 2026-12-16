@@ -126,6 +126,48 @@ int main() {
         CHECK(!ok, "alloc(0) returns false");
     }
 
+    // ---- Test 7: Tier-2 detour primitives (D8 round-trip on the CPU backend) ----
+    // evacuate -> detour_stage (frees old, stages larger) -> restore_staged -> commit.
+    // Verifies the primitive sequence resize_kv uses when a device cannot stage Tier-1,
+    // including the commit guard for an already-freed old region.
+    {
+        llama_stream_pool_buffer kv(buft, cfg, "test");
+        CHECK(kv.alloc(8), "detour: alloc(8) ok");
+
+        // seed a known pattern across the whole live region
+        uint8_t * const p0 = (uint8_t *) kv.base();
+        fill_pattern(p0, kv.bytes_allocated(), /*salt=*/11);
+
+        std::vector<uint8_t> staging(kv.bytes_allocated());
+        CHECK(kv.evacuate(p0, staging.data(), staging.size()), "detour: evacuate reads the live region");
+        bool evac_ok = true;
+        for (size_t i = 0; i < staging.size(); i++) {
+            if (staging[i] != (uint8_t)(11 + i * 7u)) { evac_ok = false; break; }
+        }
+        CHECK(evac_ok, "detour: evacuated bytes match the seeded pattern");
+
+        CHECK(kv.detour_stage(16), "detour: detour_stage(16) frees old and stages the replacement");
+        CHECK(kv.has_staged(),     "detour: a stage is pending after detour_stage");
+        CHECK(kv.detoured(),       "detour: buffer reports the detoured flag");
+        CHECK(kv.base() == nullptr, "detour: the live region is gone (old freed before alloc)");
+
+        void * const staged = kv.base_new(); // the pending replacement base
+        CHECK(kv.restore_staged(staging.data(), staged, staging.size()), "detour: restore_staged writes host bytes");
+        CHECK(kv.grow_staged_commit(), "detour: commit promotes with the old region already freed");
+        CHECK(kv.cells_allocated() == 16, "detour: capacity is 16 after commit");
+
+        uint8_t * const p1 = (uint8_t *) kv.base();
+        bool preserved = true;
+        for (size_t i = 0; i < staging.size(); i++) {
+            if (p1[i] != staging[i]) { preserved = false; break; }
+        }
+        CHECK(preserved, "detour: restored data intact at the same offsets after commit");
+
+        // detour_stage on an empty object is refused (nothing live to evacuate from)
+        llama_stream_pool_buffer empty(buft, cfg, "test");
+        CHECK(!empty.detour_stage(8), "detour: detour_stage refuses an unallocated buffer");
+    }
+
     if (g_failures == 0) {
         std::printf("\nAll stream pool KV buffer tests passed.\n");
         return 0;

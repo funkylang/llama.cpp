@@ -1356,11 +1356,13 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     // The allocator rounds internally to alloc_multiple_cells. Pool accounting is in
     // TOTAL stream-cells (n_cells rows per stream x n_stream streams), matching the
     // grow/shrink decision above — staging n_cells alone under-allocates for n_stream > 1.
-    if (!kv_alloc_->stage_resize(target_cells)) {
-        LLAMA_LOG_ERROR("%s: resize_kv() failed to stage %s KV buffer\n", __func__,
-                        need_grow ? "larger" : "smaller");
-        return false;
-    }
+    //
+    // PER-DEVICE results (per-buffer-ram-detour-concept.txt D8): a device whose new region
+    // does not fit beside its old one is reported instead of aborting everything — the pass-1
+    // loop below gives it the Tier-2 detour (evacuate to host, free old, alloc new, restore).
+    // Only when a detour itself fails does the resize abort as a whole.
+    std::vector<ggml_backend_buffer_type_t> failed_devs;
+    kv_alloc_->stage_resize_partial(target_cells, failed_devs);
 
     // ---- Pass 1: reshape, re-place and update every tensor of every device (CPU work),
     //      collecting the data-movement ops for pass 2. No bytes move yet, so all devices
@@ -1370,16 +1372,25 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     std::vector<llama_stream_pool_clear_op> clear_ops;
 
     for (auto & [buft, ctx] : ctxs_bufs.ext_ctxs) {
-        // Skip this device if no stage is pending there (size unchanged)
-        if (!kv_alloc_->has_staged(buft)) {
+        // Is this device on the detour list (its Tier-1 staging failed)?
+        const bool detour_dev = std::find(failed_devs.begin(), failed_devs.end(), buft) != failed_devs.end();
+
+        // Skip this device if no stage is pending there and it is not awaiting a detour
+        // (size unchanged, or its pool does not span this device).
+        if (!detour_dev && !kv_alloc_->has_staged(buft)) {
             continue;
         }
 
-        ggml_backend_buffer_t new_buf = kv_alloc_->buffer_new(buft);
-        if (!new_buf) {
-            LLAMA_LOG_ERROR("%s: resize_kv() failed to obtain staged buffer for device\n", __func__);
-            all_ok = false;
-            continue;
+        ggml_backend_buffer_t new_buf;
+        if (detour_dev) {
+            new_buf = nullptr; // allocated by detour_stage() below, after the evacuation
+        } else {
+            new_buf = kv_alloc_->buffer_new(buft);
+            if (!new_buf) {
+                LLAMA_LOG_ERROR("%s: resize_kv() failed to obtain staged buffer for device\n", __func__);
+                all_ok = false;
+                continue;
+            }
         }
 
         // Collect base storage tensors (K/V rows per layer) in their original placement order.
@@ -1391,6 +1402,104 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             if (t->view_src == nullptr && ggml_nelements(t) > 0) {
                 storages.push_back(t);
                 old_data_ptrs.push_back(static_cast<char *>(t->data));
+            }
+        }
+
+        // ---- Tier-2 detour (D8 steps 2-3): evacuate the live rows to host FIRST, then free
+        //      the old region and stage the replacement — it fits now that the old is gone.
+        //      The evacuation range is EXACTLY what the D2D migration would copy (per tensor,
+        //      per stream: rows [0, migrate_kv)), so no second data-selection rule exists.
+        std::vector<uint8_t> detour_compact;   // per-(tensor, stream) blocks, concatenated
+        std::vector<size_t>  detour_block_off; // offset of each block inside the compact vector
+        std::vector<ptrdiff_t> detour_block_rel; // block's offset relative to the OLD region base
+        char * detour_old_base = nullptr;      // old region base, captured before it is freed
+
+        if (detour_dev) {
+            auto * dev_buf = kv_alloc_->get_pool_buffer(buft); // live region still bound here
+
+            size_t compact_bytes = 0;
+            for (ggml_tensor * t : storages) {
+                compact_bytes += (size_t)migrate_kv * t->nb[1] * n_stream;
+            }
+            detour_compact.resize(compact_bytes);
+            detour_block_off.reserve(storages.size() * n_stream);
+            detour_block_rel.reserve(storages.size() * n_stream);
+
+            detour_old_base = static_cast<char *>(dev_buf->base());
+
+            const int64_t t_evac = ggml_time_us();
+            size_t off = 0;
+            bool evac_ok = true;
+            for (size_t i = 0; i < storages.size() && evac_ok; ++i) {
+                ggml_tensor * const t = storages[i];
+                const size_t nb1      = t->nb[1];
+                const size_t nb2_old  = (size_t)old_rows * nb1;
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    detour_block_off.push_back(off);
+                    detour_block_rel.push_back((ptrdiff_t)((old_data_ptrs[i] + (ptrdiff_t)(s * nb2_old)) - detour_old_base));
+                    const uint64_t n = (uint64_t)migrate_kv * nb1;
+                    // NOTE: ptrdiff_t, NOT char — a (char) cast truncates the stream offset
+                    // to 8 bits and corrupts every stream >= 1 (caught by fault injection).
+                    if (!dev_buf->evacuate(old_data_ptrs[i] + (ptrdiff_t) (s * nb2_old), detour_compact.data() + off, n)) {
+                        LLAMA_LOG_ERROR("%s: resize_kv() detour evacuation read failed on device\n", __func__);
+                        evac_ok = false;
+                        break;
+                    }
+                    off += n;
+                }
+            }
+            if (!evac_ok) {
+                // Nothing was freed yet — the old region and the tensors are untouched.
+                all_ok = false;
+                continue;
+            }
+
+            const int64_t evac_ms = (ggml_time_us() - t_evac) / 1000;
+            LLAMA_LOG_WARN("[KV-EVAC] %s: %llu bytes to host in %lld ms (detour, migrate_kv=%u)\n",
+                           kv_alloc_->name(), (unsigned long long)compact_bytes, (long long)evac_ms, migrate_kv);
+
+            if (!dev_buf->detour_stage(target_cells)) {
+                // The old region is FREED and no replacement exists: roll back from the host
+                // staging — re-alloc the pre-detour size, restore every block at its old
+                // relative offset, re-point the tensors. The resize then fails cleanly with
+                // the pool exactly as it was; the task is refused, state survives.
+                void * const rb = dev_buf->detour_rollback(cur_cells);
+                if (!rb) {
+                    // Even the rollback re-allocation failed: the data exists ONLY in the host
+                    // staging and every tensor pointer dangles. This contradicts the startup
+                    // envelope — Tier A (per-buffer-ram-detour-concept.txt D6): report + abort.
+                    LLAMA_LOG_ERROR("[CONTRACT-VIOLATION] %s: detour failed AND rollback re-allocation failed on %s — "
+                                    "KV state exists only in host staging, tensors dangle. Less memory than certified.\n",
+                                    __func__, ggml_backend_buft_name(buft));
+                    GGML_ABORT("stream KV pool unrecoverable after failed detour + failed rollback");
+                }
+                for (size_t b = 0; b < detour_block_off.size(); ++b) {
+                    std::memcpy(static_cast<char *>(rb) + detour_block_rel[b],
+                                detour_compact.data() + detour_block_off[b],
+                                (size_t)migrate_kv * storages[b / n_stream]->nb[1]);
+                }
+                // Re-point every storage tensor into the re-allocated region (old base may differ).
+                for (size_t i = 0; i < storages.size(); ++i) {
+                    storages[i]->data = static_cast<char *>(rb) + (ptrdiff_t)(old_data_ptrs[i] - detour_old_base);
+                }
+                // Re-point the stream views at the re-pointed storages (same math as pass 1's view loop).
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr;
+                     t = ggml_get_next_tensor(ctx.get(), t)) {
+                    if (t->view_src == nullptr || ggml_nelements(t) == 0) {
+                        continue;
+                    }
+                    t->data = static_cast<char *>(t->view_src->data) + t->view_offs;
+                }
+                LLAMA_LOG_WARN("%s: detour rolled back on %s — pool restored from host staging, resize declined\n",
+                               __func__, ggml_backend_buft_name(buft));
+                all_ok = false;
+                continue;
+            }
+            new_buf = kv_alloc_->buffer_new(buft); // the detour-staged replacement
+            if (!new_buf) {
+                LLAMA_LOG_ERROR("%s: resize_kv() detour lost its staged buffer\n", __func__);
+                all_ok = false;
+                continue;
             }
         }
 
@@ -1412,32 +1521,84 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
             }
         }
 
-        // ---- Collect data-movement ops for this device.
-        // Copies: every live cell row (old->new), one op per stream — D2D at VRAM speed.
-        // Clears: only the tail cells that a grow adds; a shrink's copies fully cover the
-        // smaller region, so zeroing is skipped entirely there.
-        for (size_t i = 0; i < storages.size(); ++i) {
-            ggml_tensor * const t   = storages[i];
-            const size_t nb1        = t->nb[1];                  // per-cell byte stride
-            const size_t nb2_new    = (size_t)new_kv * nb1;      // new stream stride
-            const size_t nb2_old    = (size_t)old_rows * nb1;    // old stream stride
+        if (detour_dev) {
+            // ---- D8 steps 5-6: re-place the compact blocks host-side at their NEW offsets,
+            //      then restore with ONE contiguous H2D copy. The device emits no D2D copy
+            //      ops (its data never touches VRAM-to-VRAM); tail clears below still run.
+            char * const new_base = static_cast<char *>(ggml_backend_buffer_get_base(new_buf));
 
-            for (uint32_t s = 0; s < n_stream; ++s) {
-                copy_ops.push_back({
-                    buft,
-                    static_cast<char *>(t->data)   + s * nb2_new,  // dst: new region
-                    old_data_ptrs[i] + s * nb2_old,                // src: old region
-                    (uint64_t)migrate_kv * nb1
-                });
+            size_t span = 0;
+            for (size_t i = 0; i < storages.size(); ++i) {
+                ggml_tensor * const t  = storages[i];
+                const size_t nb1       = t->nb[1];
+                const size_t nb2_new   = (size_t)new_kv * nb1;
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const size_t end = (size_t)(static_cast<char *>(t->data) + s * nb2_new + (size_t)migrate_kv * nb1 - new_base);
+                    span = std::max(span, end);
+                }
             }
 
-            if (need_grow && new_kv > old_rows) {
-                // Tail cells beyond the migrated range stay unwritten — zero them.
-                // One clear op per stream: each stream's tail starts where its copy ended.
+            std::vector<uint8_t> detour_expanded(span, 0); // gaps/tail: zeros — harmless, cleared below anyway
+            size_t src_off = 0;
+            for (size_t i = 0; i < storages.size(); ++i) {
+                ggml_tensor * const t  = storages[i];
+                const size_t nb1       = t->nb[1];
+                const size_t nb2_new   = (size_t)new_kv * nb1;
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const size_t dst_off = (size_t)(static_cast<char *>(t->data) + s * nb2_new - new_base);
+                    const uint64_t n     = (uint64_t)migrate_kv * nb1;
+                    std::memcpy(detour_expanded.data() + dst_off, detour_compact.data() + detour_block_off[src_off], (size_t)n);
+                    ++src_off;
+                }
+            }
+
+            const int64_t t_restore = ggml_time_us();
+            auto * dev_buf = kv_alloc_->get_pool_buffer(buft);
+            if (!dev_buf->restore_staged(detour_expanded.data(), new_base, span)) {
+                LLAMA_LOG_ERROR("%s: resize_kv() detour restore failed on device\n", __func__);
+                all_ok = false;
+                continue;
+            }
+            const int64_t restore_ms = (ggml_time_us() - t_restore) / 1000;
+            LLAMA_LOG_WARN("[KV-RESTORE] %s: %llu bytes from host in %lld ms (detour)\n",
+                           kv_alloc_->name(), (unsigned long long)span, (long long)restore_ms);
+
+            // Staging vectors die here: the data is in VRAM at its final positions.
+        }
+
+        // ---- Collect data-movement ops for this device.
+        // Copies: every live cell row (old->new), one op per stream — D2D at VRAM speed.
+        // Detoured devices emit NO copy ops: their rows were restored from host staging above.
+        // Clears: only the tail cells that a grow adds; a shrink's copies fully cover the
+        // smaller region, so zeroing is skipped entirely there.
+        if (!detour_dev) {
+            for (size_t i = 0; i < storages.size(); ++i) {
+                ggml_tensor * const t   = storages[i];
+                const size_t nb1        = t->nb[1];                  // per-cell byte stride
+                const size_t nb2_new    = (size_t)new_kv * nb1;      // new stream stride
+                const size_t nb2_old    = (size_t)old_rows * nb1;    // old stream stride
+
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    copy_ops.push_back({
+                        buft,
+                        static_cast<char *>(t->data)   + s * nb2_new,  // dst: new region
+                        old_data_ptrs[i] + s * nb2_old,                // src: old region
+                        (uint64_t)migrate_kv * nb1
+                    });
+                }
+            }
+        }
+
+        if (need_grow && new_kv > old_rows) {
+            // Tail cells beyond the migrated range stay unwritten — zero them.
+            // One clear op per stream: each stream's tail starts where its copy ended.
+            for (size_t i = 0; i < storages.size(); ++i) {
+                ggml_tensor * const t = storages[i];
+                const size_t nb1      = t->nb[1];
                 for (uint32_t s = 0; s < n_stream; ++s) {
                     clear_ops.push_back({
                         buft,
-                        static_cast<char *>(t->data) + s * nb2_new + (size_t)old_rows * nb1,
+                        static_cast<char *>(t->data) + s * ((size_t)new_kv * nb1) + (size_t)old_rows * nb1,
                         (uint64_t)(new_kv - old_rows) * nb1
                     });
                 }

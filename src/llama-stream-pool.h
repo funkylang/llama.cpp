@@ -70,6 +70,20 @@ public:
     // existing data. Returns true on success or if already at the requested size.
     bool stage_resize(uint32_t cells);
 
+    // ---- Tier-2 detour (per-buffer-ram-detour-concept.txt D8) ----
+    // Used when this device's stage_resize FAILED (the new region does not fit beside the
+    // old one). The caller evacuates the live data to host FIRST, then calls detour_stage():
+    // the old region is freed and a replacement buffer staged — it fits now that the old is
+    // gone. The buffer then flows through the normal staged machinery (pass-1 relocation,
+    // pass-2 ops, commit); the caller supplies the data with H2D write_back instead of D2D
+    // copy ops. Returns false when even the post-evacuation allocation fails — a true
+    // failure: the object is left EMPTY (old freed) and the caller must abort the resize.
+    bool detour_stage(uint32_t cells);
+
+    // True when this buffer's live region was promoted through detour_stage (old already
+    // freed, data restored from host staging by the caller).
+    bool detoured() const { return detoured_; }
+
     // The number of cells that would be allocated for 'cells' tokens (rounded up).
     uint64_t rounded_cells(uint32_t cells) const {
         return llama_stream_pool_config::round_up_cells((uint64_t)cells, config_.alloc_multiple_cells);
@@ -125,6 +139,21 @@ public:
     // Abort a pending stage: free the new buffer, keep the old.
     void grow_staged_abort();
 
+    // ---- Tier-2 detour transfers (per-buffer-ram-detour-concept.txt D8) ----
+    // Evacuation read: n_bytes at dev_base (any pointer inside the LIVE region) into host
+    // memory. Called while the old buffer is still bound. CPU buffers use memcpy directly.
+    bool evacuate(void * dev_base, uint8_t * host, uint64_t n_bytes);
+    // Restoration write: n_bytes of host staging into the PENDING staged region at dev_base
+    // (an offset inside staged_base()). Used after detour_stage() freed the old buffer —
+    // buffer_ is null until commit, so the transfer binds to the staged handle. The caller
+    // supplies one contiguous block arranged in the new layout: a single H2D copy.
+    bool restore_staged(const uint8_t * host, void * dev_base, uint64_t n_bytes);
+    // Rollback after a FAILED detour (old already freed): re-allocate a region of 'cells'
+    // (the pre-detour size) and make it live; returns its base so the caller can write its
+    // host staging back and re-point the tensors. Null = even this failed — unrecoverable,
+    // the caller must report and abort (the data exists only in its staging).
+    void * detour_rollback(uint32_t cells);
+
     // Backend-portable copy helper for the consumer's per-row migration (CPU memcpy / GPU
     // tensor copy). Copies n_bytes from (src_buf, src_base) to (dst_buf, dst_base).
     bool copy_range(ggml_backend_buffer_t dst_buf, void * dst_base,
@@ -176,6 +205,10 @@ private:
 
     uint32_t cells_allocated_ = 0;            // capacity of the current allocation
     uint32_t cells_used_ = 0;                 // live tokens stored so far
+
+    // set by detour_stage(): the old region was freed before the new one was allocated and
+    // the data is restored from host staging instead of a D2D copy (Tier-2 detour, D8).
+    bool detoured_ = false;
 };
 
 // ============================================================================
@@ -248,6 +281,14 @@ public:
     // Get the current buffer for a device (allocates if needed)
     ggml_backend_buffer_t get_buffer(ggml_backend_buffer_type_t buft);
 
+    // The pool-buffer OBJECT for a device (null when this pool does not span it). The Tier-2
+    // detour in llama_kv_cache needs tensor-level evacuate/detour_stage/restore_staged calls,
+    // which live on the buffer object rather than the raw ggml handle.
+    llama_stream_pool_buffer * get_pool_buffer(ggml_backend_buffer_type_t buft) const {
+        auto it = devices_.find(buft);
+        return it == devices_.end() ? nullptr : it->second.buffer;
+    }
+
     // Check if a device has an active buffer
     bool has_device(ggml_backend_buffer_type_t buft) const;
 
@@ -288,6 +329,13 @@ public:
     // Stage a resize (grow or shrink) on every device based on rounded allocation size.
     // Both old+new buffers stay live until commit/abort. True on success or exact match.
     bool     stage_resize(uint32_t cells);
+
+    // Stage a resize with PER-DEVICE results instead of a blind all-or-nothing abort:
+    // devices that fit keep their staged buffer; devices whose new region does not fit are
+    // reported in 'failed' (unstaged, old region untouched) and nothing is freed here. The
+    // caller decides what the failures mean — Tier-2 detour per failed device (D8) or a
+    // stage_abort() of everything staged so far. True when every device staged (or matched).
+    bool     stage_resize_partial(uint32_t cells, std::vector<ggml_backend_buffer_type_t> & failed);
 
     // Enqueue ALL ops asynchronously on each device's backend stream — no syncs in between, so
     // every device migrates concurrently (each backend runs on its own stream). Synchronizes

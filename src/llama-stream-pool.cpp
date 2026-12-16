@@ -378,6 +378,107 @@ bool llama_stream_pool_buffer::stage_resize(uint32_t cells) {
     return true;
 }
 
+// Tier-2 detour step (per-buffer-ram-detour-concept.txt D8): the caller has evacuated this
+// device's live data to host; free the old region and stage a replacement — it fits now that
+// the old is gone. The buffer then flows through the normal staged machinery; the caller
+// restores the data with restore_staged() instead of D2D copy ops.
+bool llama_stream_pool_buffer::detour_stage(uint32_t cells) {
+    if (staged_buf_) {
+        return true;  // already have a pending stage
+    }
+    if (buffer_ == nullptr || cells_allocated_ == 0) {
+        return false; // nothing live to detour from
+    }
+
+    const uint64_t needed = round_up((uint64_t)cells, config_.alloc_multiple_cells);
+    const size_t   nbytes = size_t(needed) * config_.bytes_per_cell;
+
+    // Free the old region NOW: its live bytes are in the caller's host staging. This is the
+    // whole point of the detour — the replacement allocation below has the device to itself.
+    {
+        void * const old_base = base_;
+        const uint64_t old_bytes = bytes_allocated();
+        LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes) [detour]\n",
+                       pool_name_, ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
+        ggml_backend_buffer_free(buffer_);
+        buffer_ = nullptr;
+        base_   = nullptr;
+    }
+
+    ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft_, nbytes);
+    if (!new_buf) {
+        // Even the post-evacuation allocation failed (fragmentation / driver trouble): the
+        // object is now EMPTY — the caller must abort the resize and drop the stream. The
+        // evacuated data belongs to the caller's staging and dies with it; the conversation
+        // re-prefills cold on its next activation (progress > warmth).
+        LLAMA_LOG_ERROR("[KV-STAGE-RESIZE-FAIL] %s device=%s: detour alloc of %llu bytes FAILED after freeing the old region\n",
+                        pool_name_, ggml_backend_buft_name(buft_), (unsigned long long)nbytes);
+        cells_allocated_ = 0;
+        return false;
+    }
+
+    staged_buf_   = new_buf;
+    staged_base_  = ggml_backend_buffer_get_base(new_buf);
+    staged_cells_ = (uint32_t)needed;
+    detoured_     = true;
+    LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes) [detour]\n",
+                   pool_name_, ggml_backend_buft_name(buft_), staged_base_, (unsigned long long)nbytes);
+    return true;
+}
+
+// Detour evacuation read: n_bytes at dev_base (inside the LIVE region) into host memory.
+bool llama_stream_pool_buffer::evacuate(void * dev_base, uint8_t * host, uint64_t n_bytes) {
+    return read_back(dev_base, host, n_bytes);
+}
+
+// Rollback after a FAILED detour: the old region was freed and the replacement could not be
+// staged or filled. Re-allocate a region of 'cells' (the pre-detour size — it fit moments ago)
+// and make it live again; the caller writes its host staging back into it, restoring the exact
+// pre-detour state so the tensors' old pointers become valid once more. Returns the new base
+// (never null in practice; null only if even this re-allocation fails — a true contract
+// violation, the caller must report and abort: the data exists only in its staging).
+void * llama_stream_pool_buffer::detour_rollback(uint32_t cells) {
+    // Drop any pending stage first (the failed detour may have left one).
+    if (staged_buf_) {
+        grow_staged_abort();
+    }
+    const uint64_t needed = round_up((uint64_t)cells, config_.alloc_multiple_cells);
+    const size_t   nbytes = size_t(needed) * config_.bytes_per_cell;
+
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft_, nbytes);
+    if (!buf) {
+        LLAMA_LOG_ERROR("[KV-ROLLBACK-FAIL] %s device=%s: re-allocation of %llu bytes FAILED — pool is unrecoverable\n",
+                        pool_name_, ggml_backend_buft_name(buft_), (unsigned long long)nbytes);
+        return nullptr;
+    }
+    buffer_          = buf;
+    base_            = ggml_backend_buffer_get_base(buf);
+    cells_allocated_ = (uint32_t)needed;
+    detoured_        = false;
+    LLAMA_LOG_WARN("[KV-ALLOCATED] %s device=%s: %p (%llu bytes) [detour rollback]\n",
+                   pool_name_, ggml_backend_buft_name(buft_), base_, (unsigned long long)nbytes);
+    return base_;
+}
+
+// Detour restoration write: one contiguous host block arranged in the NEW layout into the
+// pending staged region. Binds to the staged handle — buffer_ is null until commit.
+bool llama_stream_pool_buffer::restore_staged(const uint8_t * host, void * dev_base, uint64_t n_bytes) {
+    if (n_bytes == 0) {
+        return true;
+    }
+    if (!staged_buf_) {
+        return false; // nothing staged to restore into
+    }
+    if (is_cpu_buft(buft_)) {
+        std::memcpy(dev_base, host, n_bytes);
+        return true;
+    }
+    temp_ctx ctx;
+    ggml_tensor * t = wrap_region(ctx.c, staged_buf_, dev_base, n_bytes);
+    ggml_backend_tensor_set(t, host, 0, n_bytes);
+    return true;
+}
+
 bool llama_stream_pool_buffer::move_staged() {
     if (staged_buf_) {
         return true;  // already have a pending stage
@@ -403,11 +504,16 @@ bool llama_stream_pool_buffer::grow_staged_commit() {
     if (!staged_buf_) {
         return false;
     }
-    void * const old_base = base_;
-    const uint64_t old_bytes = bytes_allocated();
-    LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
-                   pool_name_, ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
-    ggml_backend_buffer_free(buffer_);
+    if (buffer_) {
+        // Normal path: the old region stayed alive until commit and is freed now.
+        void * const old_base = base_;
+        const uint64_t old_bytes = bytes_allocated();
+        LLAMA_LOG_WARN("[KV-FREE] %s device=%s: %p (%llu bytes)\n",
+                       pool_name_, ggml_backend_buft_name(buft_), old_base, (unsigned long long)old_bytes);
+        ggml_backend_buffer_free(buffer_);
+    }
+    // Detoured path (detour_stage): the old region was already freed before the replacement
+    // was allocated; nothing to free here — the host-restored staged buffer simply becomes live.
     buffer_          = staged_buf_;
     base_            = staged_base_;
     cells_allocated_ = staged_cells_;
@@ -630,6 +736,22 @@ bool llama_stream_pool_allocator::stage_resize(uint32_t cells) {
         // failed grow leaks its per-device share.
         LLAMA_LOG_WARN("stream-pool-kv: staging resize to %u cells failed on at least one device — aborting staged buffers\n", cells);
         stage_abort();
+    }
+    return all_ok;
+}
+
+// Per-device staging (per-buffer-ram-detour-concept.txt D8): devices that fit keep their
+// staged buffer; devices that do not are reported in 'failed' and left untouched. Nothing is
+// freed here — the caller either detours the failed devices or calls stage_abort() itself.
+bool llama_stream_pool_allocator::stage_resize_partial(uint32_t cells, std::vector<ggml_backend_buffer_type_t> & failed) {
+    bool all_ok = true;
+    for (auto & [buft, dev_state] : devices_) {
+        if (dev_state.buffer && !dev_state.buffer->stage_resize(cells)) {
+            LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to stage resize device %s to %u cells\n",
+                   ggml_backend_buft_name(buft), cells);
+            failed.push_back(buft);
+            all_ok = false;
+        }
     }
     return all_ok;
 }
