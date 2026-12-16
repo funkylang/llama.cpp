@@ -449,6 +449,11 @@ extern "C" {
         // 0 = derived from the context params as usual. Callers must initialize via
         // llama_context_default_params() (or zero-init); the library's initializer keeps it at 0.
         uint32_t n_kv_cache;
+
+        // fork extension (appended to the end only): stream-mode KV pool allocation chunk in cells.
+        // Pools grow and shrink in units of this size; it is the single source of truth for every
+        // chunk computation (admission sizing, decode-time growth, resize gate). 0 = library default.
+        uint32_t kv_chunk_size;
     };
 
     struct llama_model_tensor_override {

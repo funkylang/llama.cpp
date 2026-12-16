@@ -105,11 +105,12 @@ struct stream_mode_state {
 
 // Stream pool admission sizing: cells required for a prompt = round_up(prompt + headroom, chunk).
 // Used both when a stream's pools are first created and when later prompts outgrow them; the
-// decode path grows in the same chunks if generation exhausts the pool.
-static uint32_t stream_pool_required_cells(uint32_t n_prompt) {
-    const uint32_t n_headroom   = 4096;
-    const uint32_t n_alloc_mult = LLAMA_STREAM_POOL_MIN_CELLS; // 8192
-    return (((n_prompt + n_headroom) + n_alloc_mult - 1) / n_alloc_mult) * n_alloc_mult;
+// decode path grows in the same chunks if generation exhausts the pool. The chunk is the
+// configured --kv-chunk-size (params_base.kv_chunk_size); callers pass it explicitly so there
+// is no second hardcoded source of truth.
+static uint32_t stream_pool_required_cells(uint32_t n_prompt, uint32_t n_chunk) {
+    const uint32_t n_headroom = 4096;
+    return (((n_prompt + n_headroom) + n_chunk - 1) / n_chunk) * n_chunk;
 }
 
 // Stream mode: create the KV backing (one allocator + one memory) for a single slot,
@@ -2481,7 +2482,7 @@ private:
             // The previously active pool pointer is invalidated by the swap, so re-bind.
             if (sp.enabled && slot.id < (int32_t)sp.slot_memories.size()) {
                 const uint32_t n_prompt = extracted.prompt.n_tokens();
-                const uint32_t n_cells  = stream_pool_required_cells(n_prompt);
+                const uint32_t n_cells  = stream_pool_required_cells(n_prompt, params_base.kv_chunk_size);
 
                 if (sp.slot_memories[slot.id]) {
                     llama_memory_free(sp.slot_memories[slot.id]);
@@ -3888,7 +3889,7 @@ private:
                         // The previous hardcoded 256 B/cell underestimated reality ~80x on
                         // Qwen4 (main alone: 20480 B/cell), so the precheck passed vacuously
                         // and the eviction cascade never fired before a real OOM.
-                        const uint32_t cells_needed = stream_pool_required_cells(task.n_tokens());
+                        const uint32_t cells_needed = stream_pool_required_cells(task.n_tokens(), params_base.kv_chunk_size);
 
                         uint64_t bytes_per_cell_total = 0;
                         const auto first_live_bpc = [](const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocs) -> uint64_t {
@@ -4111,7 +4112,7 @@ private:
                     // SSM/SWA, not whatever pool was last active from a previous round.
                     if (sp.enabled && slot) {
                         stream_ensure_active_slot(ctx_tgt, ctx_dft, spec.get(), batch.view.batch.get(),
-                                slot->id, task.id, stream_pool_required_cells(task.n_tokens()), sp);
+                                slot->id, task.id, stream_pool_required_cells(task.n_tokens(), params_base.kv_chunk_size), sp);
                     }
 
                     if (plan.update_cache && prompt_cache) {
@@ -4748,7 +4749,7 @@ private:
         if (sp.enabled && sp.sched_current >= 0 && sp.sched_current != sp.active_slot) {
             // Lazily create this slot's KV backing on its first assignment and bind it as the
             // active memory (has_live_work guarantees a task for the capacity math).
-            const uint32_t n_cells = stream_pool_required_cells(slots[sp.sched_current].task->n_tokens());
+            const uint32_t n_cells = stream_pool_required_cells(slots[sp.sched_current].task->n_tokens(), params_base.kv_chunk_size);
             if (!stream_ensure_active_slot(ctx_tgt, ctx_dft, spec.get(), batch.view.batch.get(),
                     sp.sched_current, slots[sp.sched_current].task->id, n_cells, sp)) {
                 SRV_ERR("stream: failed to bind slot %d\n", sp.sched_current);
@@ -5352,7 +5353,7 @@ private:
                         // Stream mode: pre-allocate enough KV capacity for prompt + 4K generation headroom
                         if (sp.enabled && sp.sched_current >= 0 && sp.sched_current < (int32_t)sp.slot_memories.size()) {
                             const uint32_t n_prompt = slot.task->n_tokens();
-                            const uint32_t n_required = stream_pool_required_cells(n_prompt);
+                            const uint32_t n_required = stream_pool_required_cells(n_prompt, params_base.kv_chunk_size);
 
                             llama_memory_t slot_mem = sp.slot_memories[sp.sched_current];
                             if (slot_mem) {

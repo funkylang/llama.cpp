@@ -1697,6 +1697,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_CACHE_SIZE").set_examples({ LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
+        { "--kv-chunk-size" }, "N",
+        string_format("stream mode: KV pool allocation chunk in cells - pools grow and shrink in units of this\n"
+                      "size; the single source of truth for every chunk computation (default: %d)", params.kv_chunk_size),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument(string_format("error: --kv-chunk-size must be > 0, got %d", value));
+            }
+            params.kv_chunk_size = value;
+        }
+    ).set_env("LLAMA_ARG_KV_CHUNK_SIZE").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
         { "--kv-cache" }, "{unified,non-unified,stream}",
         "KV cache allocation mode (default: non-unified).\n"
         "conflicts with an explicit -kvu/--no-kv-unified that disagrees",

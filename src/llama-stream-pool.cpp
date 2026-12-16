@@ -478,7 +478,8 @@ bool llama_stream_pool_allocator::alloc_initial() {
         if (!dev_state.buffer) {
             // Create a buffer instance with the device-specific config
             llama_stream_pool_config kv_cfg;
-            kv_cfg.bytes_per_cell = dev_state.config.bytes_per_cell;
+            kv_cfg.bytes_per_cell       = dev_state.config.bytes_per_cell;
+            kv_cfg.alloc_multiple_cells = alloc_multiple_cells();
             
             dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg, name_);
             
@@ -520,7 +521,8 @@ ggml_backend_buffer_t llama_stream_pool_allocator::get_buffer(ggml_backend_buffe
     // If buffer not yet allocated, allocate initial region
     if (!dev_state.buffer) {
         llama_stream_pool_config kv_cfg;
-        kv_cfg.bytes_per_cell = dev_state.config.bytes_per_cell;
+        kv_cfg.bytes_per_cell       = dev_state.config.bytes_per_cell;
+        kv_cfg.alloc_multiple_cells = alloc_multiple_cells();
         
         dev_state.buffer = new llama_stream_pool_buffer(buft, kv_cfg, name_);
         

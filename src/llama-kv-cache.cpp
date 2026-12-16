@@ -1286,14 +1286,16 @@ uint32_t llama_kv_cache::get_size() const {
 // one physical reallocation). Grow whenever needed; shrink when it frees at least
 // TWO chunks — a 1-chunk saving would pay the same realloc to save too little.
 // Uses resize_kv's exact math, so passing this gate always means a reallocation.
+// The chunk size comes from the allocator (--kv-chunk-size), never hardcoded.
 bool llama_kv_cache::kv_grow_if_needed(uint32_t n_cells) {
     if (!uses_external_buffers()) {
         LLAMA_LOG_ERROR("resize_kv: kv_grow_if_needed: !uses_external_buffers() for n_cells=%u\n", n_cells);
         return false;
     }
 
-    const uint32_t target  = (n_cells * n_stream + 8191) / 8192;   // chunks needed
-    const uint32_t current = kv_alloc_->cells_allocated() / 8192;  // chunks allocated
+    const uint32_t chunk   = kv_alloc_->alloc_multiple_cells();
+    const uint32_t target  = (n_cells * n_stream + chunk - 1) / chunk;   // chunks needed
+    const uint32_t current = kv_alloc_->cells_allocated() / chunk;       // chunks allocated
 
     if (target > current) {
         LLAMA_LOG_WARN("resize_kv: kv_grow_if_needed: target=%u > current=%u chunks (n_cells=%u), growing\n",
@@ -1328,10 +1330,12 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     }
 
     // Compare CHUNKED sizes: the rounded allocation we would request vs what's live.
-    const uint32_t cur_cells = kv_alloc_->cells_allocated();
+    // The chunk is the allocator's allocation multiple (--kv-chunk-size), never hardcoded.
+    const uint32_t chunk        = kv_alloc_->alloc_multiple_cells();
+    const uint32_t cur_cells    = kv_alloc_->cells_allocated();
     const uint32_t target_cells = n_cells * n_stream;
-    const bool need_grow = (target_cells + 8191) / 8192 * 8192 > cur_cells;
-    const bool need_shrink = (target_cells + 8191) / 8192 * 8192 < cur_cells;
+    const bool need_grow   = (target_cells + chunk - 1) / chunk * chunk > cur_cells;
+    const bool need_shrink = (target_cells + chunk - 1) / chunk * chunk < cur_cells;
 
     LLAMA_LOG_WARN("%s: desired: %u, current: %u, %s\n", __func__,
                    n_cells, cur_cells,

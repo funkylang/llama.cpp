@@ -1239,10 +1239,11 @@ llama_context::kv_alloc_configs(uint32_t initial_cells) const {
             continue;
         }
         llama_stream_pool_device_config cfg;
-        cfg.bytes_per_cell = bytes_per_cell;
-        cfg.initial_cells  = cells_to_use;
-        cfg.backend        = buft_to_backend.count(buft) ? buft_to_backend[buft] : nullptr;
-        configs[buft]      = cfg;
+        cfg.bytes_per_cell       = bytes_per_cell;
+        cfg.initial_cells        = cells_to_use;
+        cfg.alloc_multiple_cells = init_params.kv_chunk_size; // 0 = allocator default
+        cfg.backend              = buft_to_backend.count(buft) ? buft_to_backend[buft] : nullptr;
+        configs[buft]            = cfg;
     }
 
     return configs;
@@ -1285,10 +1286,11 @@ llama_context::kv_alloc_configs_idx(uint32_t initial_cells) const {
             continue;
         }
         llama_stream_pool_device_config cfg;
-        cfg.bytes_per_cell = bytes_per_cell;
-        cfg.initial_cells  = cells_to_use;
-        cfg.backend        = buft_to_backend.count(buft) ? buft_to_backend[buft] : nullptr;
-        configs[buft]      = cfg;
+        cfg.bytes_per_cell       = bytes_per_cell;
+        cfg.initial_cells        = cells_to_use;
+        cfg.alloc_multiple_cells = init_params.kv_chunk_size; // 0 = allocator default
+        cfg.backend              = buft_to_backend.count(buft) ? buft_to_backend[buft] : nullptr;
+        configs[buft]            = cfg;
     }
 
     return configs;
@@ -2894,11 +2896,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
 
-                    // fork stream: grow the KV cache in fixed 8K cell chunks when a batch no longer fits.
-                    // (Agreed strategy: allocate prompt_size + 4K at admission, then +8192 cells per growth.)
-                    const uint32_t have = memory->get_kv_allocated_cells();
+                    // fork stream: grow the KV cache in fixed cell chunks when a batch no longer fits.
+                    // (Agreed strategy: allocate prompt_size + 4K at admission, then +chunk cells per
+                    // growth. The chunk is --kv-chunk-size; 0 falls back to the library default.)
+                    const uint32_t have   = memory->get_kv_allocated_cells();
+                    const uint32_t chunk  = init_params.kv_chunk_size > 0 ?
+                                            init_params.kv_chunk_size : LLAMA_STREAM_POOL_MIN_CELLS;
                     if (have > 0) {
-                        const uint32_t want = std::min(have + LLAMA_STREAM_POOL_MIN_CELLS, (uint32_t) cparams.n_ctx_seq);
+                        const uint32_t want = std::min(have + chunk, (uint32_t) cparams.n_ctx_seq);
 
                         if (want > have && memory->kv_grow_if_needed(want)) {
                             LLAMA_LOG_WARN("%s: grew KV %u -> %u cells, retrying batch of %d tokens\n",
@@ -5109,6 +5114,7 @@ llama_context_params llama_context_default_params() {
         /*.n_samplers                  =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.n_kv_cache                  =*/ 0,
+        /*.kv_chunk_size               =*/ 0,
     };
 
     return result;

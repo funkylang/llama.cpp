@@ -213,6 +213,11 @@ struct llama_stream_pool_device_config {
     // initial allocation in cells (rounded up to alloc_multiple_cells)
     uint32_t initial_cells = 8192;
 
+    // grow/shrink allocation chunk in cells -- the pool's single source of truth for
+    // every chunk computation (admission sizing, decode growth, resize gate). Set from
+    // the server's --kv-chunk-size via llama_context_params::kv_chunk_size; 0 = default.
+    uint32_t alloc_multiple_cells = 0;
+
     // the device's backend — enables async parallel migration on the backend's own stream.
     // When null, the allocator falls back to synchronous per-op copies for this device.
     ggml_backend_t backend = nullptr;
@@ -298,6 +303,18 @@ public:
             res.emplace_back(buft, dev_state.config.bytes_per_cell);
         }
         return res;
+    }
+
+    // The pool's allocation chunk in cells (--kv-chunk-size; normalized to the library
+    // default when unset). Single source of truth for every chunk computation: admission
+    // sizing, decode-time growth, the resize gate and the buffer rounding all read this.
+    uint32_t alloc_multiple_cells() const {
+        for (const auto & [buft, dev_state] : devices_) {
+            if (dev_state.config.alloc_multiple_cells > 0) {
+                return dev_state.config.alloc_multiple_cells;
+            }
+        }
+        return LLAMA_STREAM_POOL_MIN_CELLS;
     }
 
     // ---- Staged grow pass-throughs (for layout-aware KV migration by llama_kv_cache) ----
