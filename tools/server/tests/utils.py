@@ -267,7 +267,9 @@ class ServerProcess:
         if self.n_ctx:
             server_args.extend(["--ctx-size", self.n_ctx])
         if self.n_slots:
-            server_args.extend(["--parallel", self.n_slots])
+            # this fork registers --n-gpu-streams INSTEAD of --parallel for the server
+            # example (common/arg.cpp if/else on LLAMA_EXAMPLE_SERVER); both set n_parallel
+            server_args.extend(["--n-gpu-streams", self.n_slots])
         if self.ctk:
             server_args.extend(["-ctk", self.ctk])
         if self.ctv:
