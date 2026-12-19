@@ -1333,6 +1333,32 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     // The chunk is the allocator's allocation multiple (--kv-chunk-size), never hardcoded.
     const uint32_t chunk        = kv_alloc_->alloc_multiple_cells();
     const uint32_t cur_cells    = kv_alloc_->cells_allocated();
+
+    // A shrink must never drop cells a live sequence occupies. The sizing assumption
+    // ("prompt + headroom covers every cell that can be live again") breaks when a
+    // shorter task lands on a row whose warm state is longer than its own prompt —
+    // production 2026-12-19: a 40692-token request shrank a row holding ~435K cached
+    // cells down to 65536, destroying the conversation's KV under live cache metadata.
+    // Clamp the target up to just past the occupancy high-water (chunk-rounded): free
+    // cells above it are still reclaimed; live data never is; and the rounded-up floor
+    // guarantees at least one free row above the high-water inside the tensor and the
+    // cell tracker, so the next token always has a place to go (clamping to exactly the
+    // occupied rows would leave zero headroom — the following decode could not place
+    // its cell, and the decode-time regrow path is bounded by n_ctx_seq, which may be
+    // smaller than the pool). Grows never trip this (occupied <= capacity < any grow
+    // target), and a seq_rm truncation lowers the high-water first, so legitimate
+    // post-edit shrinks still proceed.
+    uint32_t occupied_rows = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        occupied_rows = std::max(occupied_rows, v_cells[s].used_max_p1());
+    }
+    const uint32_t clamp_floor = (occupied_rows + 1 + chunk - 1) / chunk * chunk;
+    if (n_cells < clamp_floor) {
+        LLAMA_LOG_WARN("resize_kv: [KV-SHRINK-CLAMP] requested %u rows/stream below live occupancy %u - clamped target up to %u\n",
+                       n_cells, occupied_rows, clamp_floor);
+        n_cells = clamp_floor;
+    }
+
     const uint32_t target_cells = n_cells * n_stream;
     const bool need_grow   = (target_cells + chunk - 1) / chunk * chunk > cur_cells;
     const bool need_shrink = (target_cells + chunk - 1) / chunk * chunk < cur_cells;

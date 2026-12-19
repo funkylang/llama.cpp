@@ -177,6 +177,45 @@ int main(int argc, char ** argv) {
     }
     CHECK(any_real, "post-grow decoding produced non-trivial output");
 
+    // ---- Shrink clamp (production data loss 2026-12-19): a shrink request below the
+    // live occupancy high-water must never destroy occupied cells. Fill ~10K cells (above
+    // the 8192-cell allocation chunk), then request a pathological resize to 2 cells:
+    // without the clamp the pool shrinks to one chunk and every cell above it is lost;
+    // with the clamp the target rises to the occupancy and all live data survives.
+    const int fill_rounds = 40;               // 40 x 256 tokens = 10240 cells at pos 5..10244
+    bool fill_ok = true;
+    for (int round = 0; round < fill_rounds && fill_ok; ++round) {
+        fill_ok = fill_kv(ctx, batch, /*tok_base=*/ 1000 + round * 256, /*n=*/ 256,
+                          /*pos_0=*/ 5 + round * 256);
+    }
+    CHECK(fill_ok, "filled 10240 more KV cells (positions 5..10244)");
+    if (!fill_ok) {
+        return 1;
+    }
+    llama_synchronize(ctx);
+
+    ggml_tensor * k0_shrink = kv->get_k_storage(layer_ids[0]);
+    const uint8_t * pre_clamp_base = static_cast<const uint8_t *>(k0_shrink->data);
+    std::vector<uint8_t> tail_before(cell_bytes);
+    std::memcpy(tail_before.data(), pre_clamp_base + 10243 * cell_bytes, cell_bytes);
+
+    const bool shrunk = kv->resize_kv(2);     // clamped up to the occupancy high-water
+    CHECK(shrunk, "resize_kv(2) below occupancy succeeds (clamped)");
+
+    ggml_tensor * k0_post = kv->get_k_storage(layer_ids[0]);
+    CHECK(k0_post->ne[1] >= 10244,
+          "post-clamp tensor still spans the occupied cells (shrink was clamped)");
+    CHECK(k0_post->ne[1] < 24576,
+          "post-clamp pool actually reclaimed the free tail (clamped shrink happened)");
+
+    std::vector<uint8_t> tail_after(cell_bytes);
+    std::memcpy(tail_after.data(), static_cast<const uint8_t *>(k0_post->data) + 10243 * cell_bytes, cell_bytes);
+    CHECK(std::memcmp(tail_before.data(), tail_after.data(), cell_bytes) == 0,
+          "high-water cell survives the clamped shrink byte-for-byte");
+
+    const bool after_clamp = fill_kv(ctx, batch, /*tok_base=*/ 20000, /*n=*/ 1, /*pos_0=*/ 10245);
+    CHECK(after_clamp, "decode succeeds past the high-water position after the clamped shrink");
+
     // Free in the correct order: batch, active external memory, allocator, context, model.
     llama_batch_ext_free(batch);
     llama_memory_free(mem);
