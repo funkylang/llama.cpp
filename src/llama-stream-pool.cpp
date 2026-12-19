@@ -552,16 +552,28 @@ size_t llama_stream_pool_allocator::total_bytes() const {
 
 uint32_t llama_stream_pool_allocator::cells_allocated() const {
     uint32_t min_cells = 0xFFFFFFFF; // Start with max to find minimum
-    
+
     for (const auto & [buft, dev_state] : devices_) {
-        if (dev_state.buffer) {
-            uint32_t cur_cells = dev_state.buffer->cells_allocated();
-            if (cur_cells < min_cells) {
-                min_cells = cur_cells;
-            }
+        if (!dev_state.buffer) {
+            continue; // pool does not span this device
+        }
+        // Zombie guard (production crash 2026-12-19): a buffer object with NEITHER a live
+        // region NOR a pending stage lost its memory — the detour freed the old region and
+        // the replacement was dropped before any rollback. Its stale cells_allocated_ must
+        // not masquerade as capacity: report 0 so callers fail loudly instead of serving
+        // a phantom pool. With the transactional resize_kv restore in place this state is
+        // unreachable; the guard is the tripwire that proves it stays that way.
+        if (dev_state.buffer->buffer() == nullptr && !dev_state.buffer->has_staged()) {
+            LLAMA_LOG_ERROR("stream-pool-kv: [CONTRACT-VIOLATION] device %s has no live region and no staged replacement — pool capacity lost\n",
+                            ggml_backend_buft_name(buft));
+            return 0;
+        }
+        uint32_t cur_cells = dev_state.buffer->cells_allocated();
+        if (cur_cells < min_cells) {
+            min_cells = cur_cells;
         }
     }
-    
+
     return (min_cells == 0xFFFFFFFF) ? 0 : min_cells; // Return 0 if no buffers allocated
 }
 
