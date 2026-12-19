@@ -275,13 +275,10 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
-// Check if an allocation of the specified size will fit in available VRAM
-// considering the keep_free_ratio reserve. Logs the decision for observability.
-static bool server_check_vram_available(float keep_free_ratio, size_t bytes_needed) {
-    if (bytes_needed == 0) {
-        return true; // nothing to allocate
-    }
-
+// Total usable free VRAM across GPU devices with the keep-free reserve applied.
+// Single source of truth for the [VRAM-PRECHECK] numbers; /status reports the same
+// quantity so schedulers never see a view that diverges from admission's.
+static std::pair<size_t, int> server_vram_available_with_reserve(float keep_free_ratio) {
     // keep_free_ratio < 0 means --keep-free was not set, treat as 0
     const float ratio = std::max(0.0f, keep_free_ratio);
 
@@ -313,6 +310,20 @@ static bool server_check_vram_available(float keep_free_ratio, size_t bytes_need
                 ratio,
                 (double)available_bytes / (1024.0 * 1024.0));
     }
+
+    return { total_available_with_reserve, n_devices_checked };
+}
+
+// Check if an allocation of the specified size will fit in available VRAM
+// considering the keep_free_ratio reserve. Logs the decision for observability.
+static bool server_check_vram_available(float keep_free_ratio, size_t bytes_needed) {
+    if (bytes_needed == 0) {
+        return true; // nothing to allocate
+    }
+
+    const float ratio = std::max(0.0f, keep_free_ratio);
+
+    const auto [total_available_with_reserve, n_devices_checked] = server_vram_available_with_reserve(ratio);
 
     // No GPU devices at all (CPU-only build/host): the VRAM question does not apply -
     // host RAM is effectively unbounded here and the real growth refusal happens at
@@ -3768,7 +3779,8 @@ private:
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET
+                          && task.type != SERVER_TASK_TYPE_STATUS_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
@@ -4304,6 +4316,81 @@ private:
                     res->id           = task.id;
                     res->slots_data   = std::move(slots_data);
                     res->n_idle_slots = n_idle_slots;
+
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_STATUS_GET:
+                {
+                    // Instantaneous load snapshot for /status (concepts/status-endpoint-draft.txt).
+                    // Sampled HERE, in the decode loop: slot/KV state belongs to this thread (P4).
+                    auto res = std::make_unique<server_task_result_status>();
+                    res->id               = task.id;
+                    res->n_slots_total    = (int) slots.size();
+                    res->n_tasks_deferred = queue_tasks.queue_tasks_deferred_size();
+                    res->kv_chunk_size    = params_base.kv_chunk_size;
+                    res->keep_free_ratio  = params_base.keep_free_ratio;
+
+                    // global mode: one per server (P6); activity is per-stream below
+                    res->kv_mode = sp.enabled       ? "stream"
+                                : params_base.kv_unified ? "unified"
+                                :                         "non-unified";
+
+                    // per-stream entries + row aggregates. Rows exist only where a slot has
+                    // KV backing (stream mode); other modes report mode.kv and empty streams[].
+                    uint64_t rows_in_use_sum = 0;
+                    uint64_t rows_alloc_sum  = 0;
+                    for (size_t i = 0; i < slots.size(); ++i) {
+                        server_slot & slot = slots[i];
+
+                        if (slot.is_processing()) {
+                            res->n_slots_busy++;
+                        } else {
+                            res->n_slots_idle++;
+                        }
+
+                        if (i >= sp.slot_memories.size() || sp.slot_memories[i] == nullptr) {
+                            continue; // seat not backed (never assigned, or released)
+                        }
+
+                        llama_memory_t mem = sp.slot_memories[i];
+
+                        // live occupancy of this stream: position count in its own memory.
+                        // Seq ids are always 0 in stream mode (kv_seq_of); -1 when empty -> 0.
+                        const llama_pos pos_max  = llama_memory_seq_pos_max(mem, 0);
+                        const uint64_t rows_used = pos_max >= 0 ? (uint64_t) (pos_max + 1) : 0;
+
+                        // allocated capacity of this stream's pool (rows-per-stream, unit-safe)
+                        const uint64_t rows_alloc = llama_memory_kv_rows_allocated(mem);
+
+                        rows_in_use_sum += rows_used;
+                        rows_alloc_sum  += rows_alloc;
+
+                        // conversation id: the slot's prompt-cache key. Reserved-idle seats keep
+                        // their KV under that key, so it stays readable while the seat is idle.
+                        const json cache_id = slot.prompt.cache_key.empty()
+                                ? json(nullptr)
+                                : json(slot.prompt.cache_key);
+
+                        res->streams_data.push_back({
+                            {"id_slot",      (int) i},
+                            {"cache_id",     cache_id},
+                            {"in_use_cells", rows_used},
+                        });
+                    }
+
+                    res->kv_rows_in_use = rows_in_use_sum;
+                    res->kv_rows_total  = rows_alloc_sum;
+
+                    // VRAM admission headroom: the very quantity [VRAM-PRECHECK] logs
+                    const auto vram = server_vram_available_with_reserve(params_base.keep_free_ratio);
+                    res->vram_available_with_reserve = vram.first;
+
+                    // stamps: wall-clock ms for consumers, monotonic uptime seconds
+                    res->ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                    if (metrics.t_start > 0) {
+                        res->uptime_s = (ggml_time_us() - metrics.t_start) / 1000000;
+                    }
 
                     queue_results.send(std::move(res));
                 } break;
@@ -7525,6 +7612,72 @@ void server_routes::init_routes() {
                 return res;
             }
         }
+
+        res->ok(res_task->to_json());
+        return res;
+    };
+
+    // GET /status - instantaneous load snapshot for schedulers.
+    // Design: concepts/status-endpoint-draft.txt (frozen v2). Always on, sampled in the
+    // decode loop (P4); sleep handling follows get_props (bypass_sleep, reachable while
+    // sleeping) + get_metrics (a task posted right before sleeping is never processed).
+    auto status_sleeping_snapshot = [this]() {
+        auto st = std::make_unique<server_task_result_status>();
+        st->is_sleeping     = true;
+        st->kv_mode         = params.kv_cache_mode == COMMON_KV_CACHE_MODE_STREAM ? "stream"
+                            : params.kv_unified                                   ? "unified"
+                            :                                                                           "non-unified";
+        st->n_slots_total   = params.n_parallel;
+        st->kv_chunk_size   = params.kv_chunk_size;
+        st->keep_free_ratio = params.keep_free_ratio;
+
+        // device-info query, thread-safe; slot/KV state does not exist while sleeping
+        const auto vram = server_vram_available_with_reserve(params.keep_free_ratio);
+        st->vram_available_with_reserve = vram.first;
+
+        st->ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+        // uptime_s stays 0: the monotonic start stamp lives with the (destroyed) metrics state
+        return st;
+    };
+
+    this->get_status = [this, status_sleeping_snapshot](const server_http_req & req) {
+        auto res = create_response(true); // bypass_sleep: must answer during sleep
+
+        if (queue_tasks.is_sleeping()) {
+            res->ok(status_sleeping_snapshot()->to_json());
+            return res;
+        }
+
+        // request the snapshot via the task queue (sampled in the decode loop, P4)
+        {
+            server_task task(SERVER_TASK_TYPE_STATUS_GET);
+            task.id = res->rd.get_new_id();
+            res->rd.post_task(std::move(task), true); // high-priority task
+        }
+
+        // a task posted right before sleeping is never processed, do not wait for it
+        auto result = res->rd.next([&]{
+            return req.should_stop() || queue_tasks.is_sleeping();
+        });
+        if (!result) {
+            if (req.should_stop()) {
+                // connection was closed
+                GGML_ASSERT(req.should_stop());
+                return res;
+            }
+            // fell asleep while waiting - answer with the sleeping snapshot
+            res->ok(status_sleeping_snapshot()->to_json());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        auto * res_task = dynamic_cast<server_task_result_status*>(result.get());
+        GGML_ASSERT(res_task != nullptr);
 
         res->ok(res_task->to_json());
         return res;

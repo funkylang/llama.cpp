@@ -1244,6 +1244,62 @@ If query param `?fail_on_no_slot=1` is set, this endpoint will respond with stat
 
 </details>
 
+### GET `/status`: Instantaneous load snapshot for schedulers
+
+Returns a compact, up-to-date snapshot of the server's load: the global KV mode, slot occupancy, per-stream KV usage with conversation ids, and VRAM admission headroom. Always enabled (no flag), read-only, and cheap enough to poll — designed for schedulers or monitors that decide whether the server can take more work BEFORE sending it. The reactive overload signal remains authoritative: when the server refuses work due to capacity, it answers HTTP 503 `overloaded_error` with a `Retry-After` header; `/status` is the proactive complement for observation, not a replacement.
+
+The endpoint also answers while the model is sleeping (`mode.sleeping: true`, load fields zero — no live state exists during sleep).
+
+Field meanings:
+
+- `ts`: wall-clock milliseconds at sample time; `uptime_s`: integer seconds since server start.
+- `mode.kv`: KV cache mode — `"unified"`, `"non-unified"`, or `"stream"` (per-slot isolated pools). One global value per server.
+- `slots`: occupancy of the parallel slot pool (`total` = configured slots, `in_use` = processing now, `idle` = the rest); `deferred_tasks` = tasks waiting in the admission queue.
+- `streams`: one entry per slot that holds live KV backing (stream mode): `id_slot`, `cache_id` (the conversation's `prompt_cache_key`, or `null` when unkeyed — reserved-idle slots keep their key), and `in_use_cells` (that stream's live KV occupancy).
+- `kv_cells`: aggregates over the backed streams, in ROWS PER STREAM summed (`unit`). `total` = allocated capacity (chunk-rounded, granularity `realloc_chunk` = `--kv-chunk-size`); `in_use` = sum of `streams[].in_use_cells`. One row = one KV position: text tokens map 1:1 to rows, but media chunks (e.g. M-RoPE images) can occupy multiple positions per token — for token-level counts use `/slots` (`n_ctx`, `n_prompt_tokens`).
+- `vram.available_with_reserve`: free VRAM across GPU devices after the `--keep-free` reserve, i.e. exactly the quantity the admission precheck compares against; 0 on CPU-only hosts. `keep_free_ratio`: the configured ratio (-1 = unset).
+
+**Response format**
+
+<details>
+<summary>Example (stream mode, one active conversation)</summary>
+
+```json
+{
+  "ts": 1797682983396,
+  "uptime_s": 6,
+  "mode": {
+    "kv": "stream",
+    "sleeping": false
+  },
+  "slots": {
+    "total": 2,
+    "in_use": 0,
+    "idle": 2,
+    "deferred_tasks": 0
+  },
+  "streams": [
+    {
+      "id_slot": 0,
+      "cache_id": "conv-42",
+      "in_use_cells": 28
+    }
+  ],
+  "kv_cells": {
+    "total": 8192,
+    "in_use": 28,
+    "realloc_chunk": 8192,
+    "unit": "rows_per_stream_summed"
+  },
+  "vram": {
+    "available_with_reserve": 21474836480,
+    "keep_free_ratio": 0.05
+  }
+}
+```
+
+</details>
+
 ### GET `/metrics`: Prometheus compatible metrics exporter
 
 This endpoint is only accessible if `--metrics` is set.

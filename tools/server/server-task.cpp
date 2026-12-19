@@ -1608,6 +1608,39 @@ json server_task_result_slots::to_json() {
     return slots_data;
 }
 
+//
+// server_task_result_status
+//
+// wire shape frozen in concepts/status-endpoint-draft.txt (v2): top-level keys
+// ts / uptime_s / mode / slots / streams / kv_cells / vram, in that order.
+json server_task_result_status::to_json() {
+    return json {
+        {"ts",       ts_ms},
+        {"uptime_s", uptime_s},
+        {"mode",     json {
+            {"kv",       kv_mode},
+            {"sleeping", is_sleeping},
+        }},
+        {"slots",    json {
+            {"total",          n_slots_total},
+            {"in_use",         n_slots_busy},
+            {"idle",           n_slots_idle},
+            {"deferred_tasks", n_tasks_deferred},
+        }},
+        {"streams",  streams_data},
+        {"kv_cells", json {
+            {"total",         kv_rows_total},
+            {"in_use",        kv_rows_in_use},
+            {"realloc_chunk", kv_chunk_size},
+            {"unit",          std::string("rows_per_stream_summed")},
+        }},
+        {"vram",     json {
+            {"available_with_reserve", vram_available_with_reserve},
+            {"keep_free_ratio",        keep_free_ratio},
+        }},
+    };
+}
+
 json server_task_result_metrics::to_json() {
     // not used, /metrics renders prometheus text via to_metrics()
     return json{};

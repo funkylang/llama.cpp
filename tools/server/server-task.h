@@ -32,6 +32,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_STATUS_GET, // instantaneous /status snapshot, sampled in the decode loop
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -657,6 +658,46 @@ struct server_task_result_metrics : server_task_result {
         double value; // prometheus values are always float64
     };
     std::string to_metrics();
+};
+
+// used by /status API - instantaneous load snapshot for schedulers.
+// Wire shape frozen in concepts/status-endpoint-draft.txt (v2, 2026-12-19).
+// All fields are sampled inside the decode loop (P4); to_json() maps them onto
+// the wire keys exactly. kv_rows_high_water is deliberately ABSENT from v0:
+// no unit-safe public source exists without new virtuals across every memory
+// variant - flagged for a follow-up, never report a fake 0.
+struct server_task_result_status : server_task_result {
+    // global mode (one per server; activity is per-stream - P6)
+    std::string kv_mode = "unified";   // "unified" | "non-unified" | "stream"
+    bool        is_sleeping = false;
+
+    // slot / stream aggregates (concurrency units = GPU streams)
+    int n_slots_total    = 0;
+    int n_slots_busy     = 0;
+    int n_slots_idle     = 0;
+    int n_tasks_deferred = 0;
+
+    // per-stream entries, prebuilt as json in the decode loop:
+    // {id_slot, cache_id (null when unkeyed), in_use_cells}
+    json streams_data = json::array();
+
+    // KV rows - unit: ROWS PER STREAM summed over backed streams. Deliberately
+    // NOT "cells": llama_memory_kv_rows_allocated() is unit-safe by construction
+    // and each slot memory is single-stream, so summed rows are unambiguous.
+    uint64_t kv_rows_total  = 0;       // allocated capacity (chunk-rounded)
+    uint64_t kv_rows_in_use = 0;       // live occupancy = sum of entries' in_use_cells
+    uint32_t kv_chunk_size  = 0;       // --kv-chunk-size: realloc granularity (params value)
+
+    // VRAM admission headroom: the precheck quantity, free*(1-keep_free) summed
+    // over devices (same numbers [VRAM-PRECHECK] logs)
+    uint64_t vram_available_with_reserve = 0;
+    float    keep_free_ratio             = 0.0f;
+
+    // sampling stamps (wall clock ms + monotonic uptime seconds)
+    int64_t ts_ms    = 0;
+    int64_t uptime_s = 0;
+
+    virtual json to_json() override;
 };
 
 // used by /slots API
