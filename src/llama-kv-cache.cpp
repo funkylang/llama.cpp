@@ -1791,6 +1791,27 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     LLAMA_LOG_WARN("%s: %s KV cache %u -> %u cells (migrated %u%s) [pool %u -> %u total]\n", __func__,
                    need_grow ? "grown" : "shrunk", old_rows, new_kv, migrate_kv, freed_str,
                    cur_cells, target_cells);
+
+    // Per-stream context sum-up — ONE message closing this reallocation block. Lists every
+    // stream's occupied context (high-water rows) as "32K + 128K + ... = total" (K = 1024),
+    // so the per-stream load and its aggregate are visible on every realloc. The reserved
+    // capacity is appended separately: the reserved-vs-occupied gap is the over-reservation
+    // that exhausts per-device VRAM headroom.
+    {
+        const uint32_t reserved_rows = kv_alloc_->cells_allocated() / n_stream;
+        std::string ctx_sum;   // "32K + 128K + ..."
+        uint64_t occ_total = 0;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const uint32_t occ = v_cells[s].used_max_p1();
+            occ_total += occ;
+            char buf[48];
+            snprintf(buf, sizeof(buf), "%s%uK", s ? " + " : "", occ / 1024);
+            ctx_sum += buf;
+        }
+        LLAMA_LOG_WARN("%s: [KV-SUMMARY] context size: %s = %lluK (rows/stream) | reserved=%uK/stream\n",
+                       __func__, ctx_sum.c_str(),
+                       (unsigned long long)(occ_total / 1024), reserved_rows / 1024);
+    }
     return true;
 }
 

@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-19 21:46:18 Make stream KV resize transactional across devices"
+#define FORK_VERSION "2026-12-20 19:45:05 Add per-stream KV context sum-up on reallocation"
