@@ -113,6 +113,39 @@ static uint32_t stream_pool_required_cells(uint32_t n_prompt, uint32_t n_chunk) 
     return (((n_prompt + n_headroom) + n_chunk - 1) / n_chunk) * n_chunk;
 }
 
+// Emit [KV-SUMMARY] for ALL backed streams in stream mode. Shows per-stream occupancy
+// (high-water position, chunk-rounded up) and total allocated capacity across all slots.
+// Called after any operation that might trigger a resize (admission, decode growth).
+static void server_kv_summary_all_streams(const std::vector<llama_memory_t> & slot_memories) {
+    std::string occ_sum;
+    uint64_t occ_total = 0, alloc_total = 0;
+    uint32_t n_streams = 0;
+
+    for (const auto & mem : slot_memories) {
+        if (!mem) continue; // slot not backed yet
+
+        const uint32_t pos_high = llama_memory_seq_pos_max(mem, 0);
+        // Round occupancy UP to chunk boundary (assume 8192 default; could be passed as param)
+        const uint32_t chunk_cells = 8192;  // TODO: pass actual chunk size from params
+        const uint64_t occ_rounded = ((uint64_t)(pos_high + 1) + chunk_cells - 1) / chunk_cells * chunk_cells;
+
+        occ_total += occ_rounded;
+        alloc_total += llama_memory_kv_rows_allocated(mem);  // total capacity for this stream
+
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%s%lluK", occ_sum.empty() ? "" : " + ",
+                 (unsigned long long)(occ_rounded / 1024));
+        occ_sum += buf;
+        n_streams++;
+    }
+
+    if (n_streams == 0) return; // no streams backed yet
+
+    SRV_WRN("[KV-SUMMARY] occupied: %s = %lluK | allocated: %lluK (%u stream%s)\n",
+            occ_sum.c_str(), (unsigned long long)(occ_total / 1024),
+            (unsigned long long)(alloc_total / 1024), n_streams, n_streams > 1 ? "s" : "");
+}
+
 // Stream mode: create the KV backing (one allocator + one memory) for a single slot,
 // lazily on its first assignment. Backs both the main and the draft/MTP context in lockstep
 // with capacity taken from the stream's initial prompt (n_cells, see
@@ -234,6 +267,9 @@ static bool stream_ensure_active_slot(
         if (!sp.slot_memories[i_slot]) {
             return true; // no independent KV cache (e.g. shared-memory MTP): nothing to bind
         }
+
+        // Emit summary for ALL streams after initial slot backing.
+        server_kv_summary_all_streams(sp.slot_memories);
     }
 
     llama_context_set_active_memory(ctx_tgt, sp.slot_memories[i_slot]);
@@ -2515,6 +2551,9 @@ private:
                     llama_context_set_active_memory(slot.ctx_tgt, sp.slot_memories[slot.id]);
                     SLT_INF(slot, "stream: pool replaced for cache restore (%u cells for prompt=%u + 4096 headroom)\n",
                             n_cells, n_prompt);
+
+                    // Emit summary for ALL streams after initial/replacement backing.
+                    server_kv_summary_all_streams(sp.slot_memories);
                 }
                 if (ctx_dft && slot.id < (int32_t)sp.slot_memories_dft.size() && sp.slot_memories_dft[slot.id]) {
                     llama_context_set_active_memory(slot.ctx_dft, sp.slot_memories_dft[slot.id]);
@@ -5478,6 +5517,9 @@ private:
 
                                 SLT_INF(slot, "stream: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
                                         n_required, n_prompt);
+
+                                // Emit summary for ALL streams after any resize/growth event.
+                                server_kv_summary_all_streams(sp.slot_memories);
                             }
                         }
 

@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-21 10:05:30 Clarify KV summary output: chunk-aligned occupancy and allocated capacity"
+#define FORK_VERSION "2026-12-21 11:09:57 Emit KV summary for ALL streams at server level"
