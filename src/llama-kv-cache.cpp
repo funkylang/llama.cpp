@@ -1791,6 +1791,39 @@ bool llama_kv_cache::resize_kv(uint32_t n_cells) {
     LLAMA_LOG_WARN("%s: %s KV cache %u -> %u cells (migrated %u%s) [pool %u -> %u total]\n", __func__,
                    need_grow ? "grown" : "shrunk", old_rows, new_kv, migrate_kv, freed_str,
                    cur_cells, target_cells);
+
+    // Per-stream context sum-up — ONE line closing this reallocation. Shows each stream's
+    // OCCUPANCY (high-water position, chunk-rounded up) and TOTAL ALLOCATED CAPACITY after resize.
+    // Format: "occupied: 24K + 32K = 56K | allocated: 16K/stream x 2 streams = 32K"
+    // K = 1024. Occupancy is rounded up to chunks so you see the actual memory footprint per stream.
+    {
+        std::string occ_sum;   // "24K + 32K"
+        uint64_t occ_total = 0;
+        const uint32_t chunk_cells = kv_alloc_->alloc_multiple_cells();  // e.g. 8192
+        
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            // used_max_p1() gives the high-water position index (not token count yet written)
+            const uint32_t pos_high = v_cells[s].used_max_p1();
+            
+            // Round occupancy UP to chunk boundary to show actual memory footprint
+            // Example: pos=5000 with chunk=8192 rounds to 8192 (one full chunk allocated)
+            const uint64_t occ_rounded = ((uint64_t)(pos_high + 1) + chunk_cells - 1) / chunk_cells * chunk_cells;
+            
+            occ_total += occ_rounded;
+            char buf[48];
+            snprintf(buf, sizeof(buf), "%s%lluK", occ_sum.empty() ? "" : " + ", 
+                     (unsigned long long)(occ_rounded / 1024));
+            occ_sum += buf;
+        }
+        
+        // Allocated capacity after resize: target_cells rounded to chunks (this is the NEW size)
+        const uint64_t allocated_total = ((uint64_t)target_cells + chunk_cells - 1) / chunk_cells * chunk_cells;
+        const uint32_t streams = n_stream;
+        
+        LLAMA_LOG_WARN("%s: [KV-SUMMARY] occupied: %s = %lluK | allocated: %lluK (%u stream%s)\n",
+                       __func__, occ_sum.c_str(), (unsigned long long)(occ_total / 1024),
+                       (unsigned long long)(allocated_total / 1024), streams, streams > 1 ? "s" : "");
+    }
     return true;
 }
 

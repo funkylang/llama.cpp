@@ -5004,35 +5004,6 @@ private:
                 break; // stop any further processing
             }
         }
-
-        // Per-stream context sum-up — ONE line per decode round, AFTER the batch has been
-        // decoded (cells written), from the server level where ALL streams are visible (one
-        // slot per stream in stream mode). Lists every backed stream's used context as
-        // "32K + 128K + ... = total" (K = 1024), plus reserved capacity; the reserved-vs-used
-        // gap is the over-reservation that exhausts per-device VRAM headroom. Placed here, not
-        // at admission or before llama_decode, because occupancy is only meaningful once the
-        // KV cells exist.
-        if (sp.enabled) {
-            std::string ctx_sum;   // "32K + 128K + ..."
-            uint64_t occ_total = 0, res_total = 0;
-            for (size_t i = 0; i < sp.slot_memories.size(); ++i) {
-                if (!sp.slot_memories[i]) {
-                    continue; // seat not backed
-                }
-                const llama_pos pos_max = llama_memory_seq_pos_max(sp.slot_memories[i], 0);
-                const uint64_t occ = pos_max >= 0 ? (uint64_t) (pos_max + 1) : 0;
-                const uint64_t res = llama_memory_kv_rows_allocated(sp.slot_memories[i]);
-                occ_total += occ;
-                res_total += res;
-                char buf[48];
-                snprintf(buf, sizeof(buf), "%s%lluK", ctx_sum.empty() ? "" : " + ",
-                         (unsigned long long) (occ / 1024));
-                ctx_sum += buf;
-            }
-            SRV_INF("[KV-SUMMARY] context size: %s = %lluK | reserved=%lluK\n",
-                    ctx_sum.c_str(), (unsigned long long) (occ_total / 1024),
-                    (unsigned long long) (res_total / 1024));
-        }
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
