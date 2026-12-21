@@ -113,25 +113,33 @@ static uint32_t stream_pool_required_cells(uint32_t n_prompt, uint32_t n_chunk) 
     return (((n_prompt + n_headroom) + n_chunk - 1) / n_chunk) * n_chunk;
 }
 
-// Emit [KV-SUMMARY] for ALL backed streams in stream mode. Shows per-stream occupancy
-// (high-water position, chunk-rounded up) and total allocated capacity across all slots.
-// Called after any operation that might trigger a resize (admission, decode growth).
-static void server_kv_summary_all_streams(const std::vector<llama_memory_t> & slot_memories) {
+// Emit [KV-SUMMARY] for ALL pools across ALL streams in stream mode. Shows per-stream
+// occupancy (high-water position, chunk-rounded up), the prompt size that drove this
+// allocation (in chunks), per-pool allocation breakdown (main, indexer, draft,
+// draft-indexer), and the GRAND TOTAL. Called after any resize (admission, decode growth).
+static void server_kv_summary_all_streams(
+        const std::vector<llama_memory_t> & slot_memories,
+        const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocators,
+        const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocators_idx,
+        const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocators_dft,
+        const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocators_dft_idx,
+        uint32_t chunk_cells,
+        uint32_t n_prompt) {
+
+    // Part 1: per-stream occupancy (from memories)
     std::string occ_sum;
-    uint64_t occ_total = 0, alloc_total = 0;
+    uint64_t occ_total = 0;
     uint32_t n_streams = 0;
 
     for (const auto & mem : slot_memories) {
         if (!mem) continue; // slot not backed yet
 
         const uint32_t pos_high = llama_memory_seq_pos_max(mem, 0);
-        // Round occupancy UP to chunk boundary (assume 8192 default; could be passed as param)
-        const uint32_t chunk_cells = 8192;  // TODO: pass actual chunk size from params
+        // Round occupancy UP to chunk boundary: this is the memory footprint this stream
+        // actually occupies (a stream with 5K tokens in a 32K chunk costs one full chunk).
         const uint64_t occ_rounded = ((uint64_t)(pos_high + 1) + chunk_cells - 1) / chunk_cells * chunk_cells;
 
         occ_total += occ_rounded;
-        alloc_total += llama_memory_kv_rows_allocated(mem);  // total capacity for this stream
-
         char buf[48];
         snprintf(buf, sizeof(buf), "%s%lluK", occ_sum.empty() ? "" : " + ",
                  (unsigned long long)(occ_rounded / 1024));
@@ -139,11 +147,52 @@ static void server_kv_summary_all_streams(const std::vector<llama_memory_t> & sl
         n_streams++;
     }
 
-    if (n_streams == 0) return; // no streams backed yet
+    // Part 2: prompt size in chunks (the BASE that drove this allocation)
+    const uint64_t prompt_chunks = ((uint64_t)n_prompt + chunk_cells - 1) / chunk_cells;
 
-    SRV_WRN("[KV-SUMMARY] occupied: %s = %lluK | allocated: %lluK (%u stream%s)\n",
+    // Part 3: per-pool allocation breakdown (from allocators — rows/stream, chunk-aligned)
+    // Use total_bytes / bytes_per_cell_total to get the logical pool size (rows per stream),
+    // NOT cells_allocated() which returns the per-device count (wrong for tensor-split KV).
+    uint64_t total_main = 0, total_idx = 0, total_dft = 0, total_dft_idx = 0;
+
+    auto pool_rows = [](const std::unique_ptr<llama_stream_pool_allocator> & alloc) -> uint64_t {
+        if (!alloc) return 0;
+        const uint64_t bpc = alloc->bytes_per_cell_total();
+        if (bpc == 0) return 0;
+        return alloc->total_bytes() / bpc;  // total bytes / bytes-per-cell = rows/stream
+    };
+
+    for (const auto & alloc : allocators) {
+        total_main += pool_rows(alloc);
+    }
+    for (const auto & alloc : allocators_idx) {
+        total_idx += pool_rows(alloc);
+    }
+    for (const auto & alloc : allocators_dft) {
+        total_dft += pool_rows(alloc);
+    }
+    for (const auto & alloc : allocators_dft_idx) {
+        total_dft_idx += pool_rows(alloc);
+    }
+
+    const uint64_t grand_total = total_main + total_idx + total_dft + total_dft_idx;
+
+    // Part 4: emit the complete picture
+    if (n_streams == 0 && grand_total == 0) {
+        SRV_WRN("[KV-SUMMARY] prompt: %llu chunks | occupied: 0K = 0K | pools: 0K (0 streams, no pools)\n",
+                (unsigned long long)prompt_chunks);
+        return;
+    }
+
+    SRV_WRN("[KV-SUMMARY] prompt: %llu chunks (%u tokens) | occupied: %s = %lluK | main: %lluK + idx: %lluK + dft: %lluK + dft-idx: %lluK = %lluK TOTAL (%u stream%s)\n",
+            (unsigned long long)prompt_chunks, n_prompt,
             occ_sum.c_str(), (unsigned long long)(occ_total / 1024),
-            (unsigned long long)(alloc_total / 1024), n_streams, n_streams > 1 ? "s" : "");
+            (unsigned long long)(total_main / 1024),
+            (unsigned long long)(total_idx / 1024),
+            (unsigned long long)(total_dft / 1024),
+            (unsigned long long)(total_dft_idx / 1024),
+            (unsigned long long)(grand_total / 1024),
+            n_streams, n_streams > 1 ? "s" : "");
 }
 
 // Stream mode: create the KV backing (one allocator + one memory) for a single slot,
@@ -267,9 +316,6 @@ static bool stream_ensure_active_slot(
         if (!sp.slot_memories[i_slot]) {
             return true; // no independent KV cache (e.g. shared-memory MTP): nothing to bind
         }
-
-        // Emit summary for ALL streams after initial slot backing.
-        server_kv_summary_all_streams(sp.slot_memories);
     }
 
     llama_context_set_active_memory(ctx_tgt, sp.slot_memories[i_slot]);
@@ -2551,9 +2597,6 @@ private:
                     llama_context_set_active_memory(slot.ctx_tgt, sp.slot_memories[slot.id]);
                     SLT_INF(slot, "stream: pool replaced for cache restore (%u cells for prompt=%u + 4096 headroom)\n",
                             n_cells, n_prompt);
-
-                    // Emit summary for ALL streams after initial/replacement backing.
-                    server_kv_summary_all_streams(sp.slot_memories);
                 }
                 if (ctx_dft && slot.id < (int32_t)sp.slot_memories_dft.size() && sp.slot_memories_dft[slot.id]) {
                     llama_context_set_active_memory(slot.ctx_dft, sp.slot_memories_dft[slot.id]);
@@ -5519,7 +5562,9 @@ private:
                                         n_required, n_prompt);
 
                                 // Emit summary for ALL streams after any resize/growth event.
-                                server_kv_summary_all_streams(sp.slot_memories);
+                                server_kv_summary_all_streams(sp.slot_memories, sp.allocators,
+                                        sp.allocators_idx, sp.allocators_dft, sp.allocators_dft_idx,
+                                        params_base.kv_chunk_size, n_prompt);
                             }
                         }
 

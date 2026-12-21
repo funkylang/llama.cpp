@@ -496,45 +496,6 @@ bool llama_stream_pool_allocator::alloc_initial() {
     
     LLAMA_LOG_WARN( "stream-pool-kv: total allocation for this allocator: %.2f MiB\n",
            (double)total_bytes / (1024.0 * 1024.0));
-
-    // Emit initial summary after first allocation — same format as resize_kv summaries.
-    // Shows occupancy (zero at this point) and allocated capacity for each stream.
-    {
-        std::string occ_sum;
-        uint64_t occ_total = 0;
-        const uint32_t chunk_cells = alloc_multiple_cells();
-
-        // In stream mode, each device has its own buffer; occupancy is per-stream (n_stream=1 per device).
-        // For initial allocation, all streams have zero occupancy.
-        for (const auto & [buft, dev_state] : devices_) {
-            if (!dev_state.buffer) continue;
-
-            // Initial allocation: no cells written yet, so occupancy is 0
-            const uint32_t pos_high = 0;  // used_max_p1() would return 0 here
-            const uint64_t occ_rounded = ((uint64_t)(pos_high + 1) + chunk_cells - 1) / chunk_cells * chunk_cells;
-
-            occ_total += occ_rounded;
-            char buf[48];
-            snprintf(buf, sizeof(buf), "%s%lluK", occ_sum.empty() ? "" : " + ",
-                     (unsigned long long)(occ_rounded / 1024));
-            occ_sum += buf;
-        }
-
-        // Allocated capacity: sum of all devices' initial_cells rounded to chunks
-        uint64_t allocated_total = 0;
-        for (const auto & [buft, dev_state] : devices_) {
-            if (!dev_state.buffer) continue;
-            const uint32_t cells = dev_state.config.initial_cells;
-            allocated_total += ((uint64_t)cells + chunk_cells - 1) / chunk_cells * chunk_cells;
-        }
-
-        const uint32_t streams = devices_.size();
-
-        LLAMA_LOG_WARN("%s: [KV-SUMMARY] occupied: %s = %lluK | allocated: %lluK (%u stream%s)\n",
-                       "alloc_initial", occ_sum.c_str(), (unsigned long long)(occ_total / 1024),
-                       (unsigned long long)(allocated_total / 1024), streams, streams > 1 ? "s" : "");
-    }
-
     return true;
 }
 
