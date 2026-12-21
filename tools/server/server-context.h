@@ -118,6 +118,7 @@ struct server_routes {
     server_http_context::handler_t get_slots;
     server_http_context::handler_t post_slots;
     server_http_context::handler_t get_status;
+    server_http_context::handler_t post_cache_delete; // targeted conversation reclamation by prompt_cache_key
     server_http_context::handler_t get_props;
     server_http_context::handler_t post_props;
     server_http_context::handler_t post_infill;

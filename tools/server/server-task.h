@@ -33,6 +33,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
     SERVER_TASK_TYPE_STATUS_GET, // instantaneous /status snapshot, sampled in the decode loop
+    SERVER_TASK_TYPE_CACHE_DELETE, // targeted conversation-buffer deletion by prompt_cache_key, handled in the decode loop
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -724,6 +725,24 @@ struct server_task_result_slot_save_load : server_task_result {
 
 struct server_task_result_slot_erase : server_task_result {
     size_t n_erased;
+
+    virtual json to_json() override;
+};
+
+// used by the cache-delete endpoint: targeted conversation reclamation addressed by
+// prompt_cache_key (the task carries the key in its prompt_cache_key field). All values
+// are accounting for what the delete actually reclaimed, sampled in the decode loop.
+// freed_mib is stream-mode only (pool bytes); in unified/non-unified modes there is no
+// per-slot byte accessor - freed_rows then counts the rows logically freed (= erased
+// prompt tokens), and freed_mib stays 0 (never a fake measurement).
+struct server_task_result_cache_delete : server_task_result {
+    int         id_slot             = -1;
+    std::string cache_id;              // the deleted conversation key (echo)
+    bool        stream_mode         = false; // which release path ran
+    uint64_t    freed_rows          = 0;     // KV rows reclaimed
+    double      freed_mib           = 0.0;   // device bytes reclaimed (stream mode only)
+    size_t      n_tokens_erased     = 0;     // prompt tokens dropped from the slot
+    bool        reservation_cleared = false; // the row's key reservation was dropped
 
     virtual json to_json() override;
 };

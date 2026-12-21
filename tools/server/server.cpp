@@ -257,6 +257,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
     // instantaneous load snapshot for schedulers (concepts/status-endpoint-draft.txt)
     ctx_http.get ("/status",                   ex_wrapper(routes.get_status));
+    // targeted conversation reclamation by prompt_cache_key (concepts/cache-delete-endpoint.txt)
+    ctx_http.post("/cache/delete",             ex_wrapper(routes.post_cache_delete));
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
@@ -631,6 +633,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
     routes.get_status                  = models_routes->proxy_get;
+    routes.post_cache_delete           = models_routes->proxy_post;
 
     // custom routes for router
     routes.get_props                   = models_routes->get_router_props;

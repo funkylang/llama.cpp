@@ -1781,6 +1781,21 @@ json server_task_result_slot_erase::to_json() {
 }
 
 //
+// server_task_result_cache_delete
+//
+json server_task_result_cache_delete::to_json() {
+    return json {
+        { "id_slot",             id_slot },
+        { "cache_id",            cache_id },
+        { "stream_mode",         stream_mode },
+        { "freed_rows",          freed_rows },
+        { "freed_mib",           freed_mib },
+        { "n_tokens_erased",     n_tokens_erased },
+        { "reservation_cleared", reservation_cleared },
+    };
+}
+
+//
 // server_task_result_get_lora
 //
 

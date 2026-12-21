@@ -4608,6 +4608,160 @@ private:
                     res->n_erased = n_erased;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_CACHE_DELETE:
+                {
+                    // Targeted conversation reclamation by prompt_cache_key
+                    // (concepts/cache-delete-endpoint.txt): delete everything the slot
+                    // holds for this conversation - its stream buffers (stream mode),
+                    // prompt state + checkpoints, any shared prompt-cache entries under
+                    // the same key - and drop the row's key reservation.
+                    const std::string key = task.prompt_cache_key;
+
+                    // An empty key would match every UNKEYED row (their cache_key is ""):
+                    // refuse at the source instead of deleting a random conversation.
+                    if (key.empty()) {
+                        send_error(task, "delete requires a prompt_cache_key", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    // key -> slot resolution: same source /status reports.
+                    server_slot * target = nullptr;
+                    for (auto & s : slots) {
+                        if (s.prompt.cache_key == key) {
+                            if (target != nullptr) {
+                                SRV_WRN("[CACHE-DELETE] DIVERGENCE: more than one slot claims key %.8s\n", key.c_str());
+                            }
+                            target = &s;
+                            break;
+                        }
+                    }
+                    if (target == nullptr) {
+                        SRV_WRN("[CACHE-DELETE] task %d: no conversation with this id\n", task.id);
+                        send_error(task, "no cached conversation with this id", ERROR_TYPE_NOT_FOUND);
+                        break;
+                    }
+
+                    // Row-state semantics (design decision 1): IDLE -> delete. STOP means
+                    // the connection closed but the server is still finishing its cycle -
+                    // client-side close-then-delete is sequential, server-side it overlaps;
+                    // defer until the row releases. A truly active conversation gets an
+                    // HTTP error.
+                    const bool stopped = target->slot_table && target->slot_table->is_stopped(target->id);
+                    if (target->is_processing()) {
+                        if (stopped) {
+                            SRV_INF("[CACHE-DELETE] task %d: slot %d finishing a closed conversation - deferring\n",
+                                    task.id, target->id);
+                            queue_tasks.defer(std::move(task));
+                        } else {
+                            SRV_WRN("[CACHE-DELETE] task %d: REFUSED - slot %d is actively generating\n",
+                                    task.id, target->id);
+                            send_error(task, "conversation is active; delete refused", ERROR_TYPE_UNAVAILABLE);
+                        }
+                        break;
+                    }
+
+                    // Accounting BEFORE the release.
+                    const size_t n_tokens_erased = target->prompt.tokens.size();
+                    uint64_t freed_rows = 0;
+                    double   freed_mib  = 0.0;
+
+                    if (sp.enabled) {
+                        // Stream mode: all four pools of the slot die together
+                        // ([KV-FREE] markers from the allocators' destructors).
+                        const int i_slot = target->id;
+                        if (i_slot >= 0 && i_slot < (int32_t) sp.slot_memories.size() && sp.slot_memories[i_slot]) {
+                            freed_rows = llama_memory_kv_rows_allocated(sp.slot_memories[i_slot]);
+                        }
+                        double bytes = 0.0;
+                        auto add_pool_bytes = [&bytes](const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & vec, int i) {
+                            if (i >= 0 && i < (int32_t) vec.size() && vec[i]) {
+                                bytes += (double) vec[i]->total_bytes();
+                            }
+                        };
+                        add_pool_bytes(sp.allocators,          i_slot);
+                        add_pool_bytes(sp.allocators_idx,      i_slot);
+                        add_pool_bytes(sp.allocators_dft,      i_slot);
+                        add_pool_bytes(sp.allocators_dft_idx,  i_slot);
+                        freed_mib = bytes / (1024.0 * 1024.0);
+
+                        // Bound-slot invariant (server_find_eviction_candidate): the contexts'
+                        // active-memory pointers must never reference freed memory. An idle slot
+                        // can still be the LAST BOUND one; unbind it here so the next round's
+                        // ensure_active_slot re-binds (and re-points the batch/spec views)
+                        // before any decode touches memory.
+                        if (sp.active_slot   == i_slot) { sp.active_slot   = -1; }
+                        if (sp.sched_current == i_slot) { sp.sched_current = -1; }
+
+                        stream_release_slot_backing(sp, i_slot);
+
+                        // The freed pools ARE an allocation change: emit the new total
+                        // right away - no decode round follows a delete, so the
+                        // per-round poll would not fire until unrelated traffic arrives.
+                        server_kv_summary_check(sp);
+
+                        // Token-history-only clear: prompt_clear() would run seq_rm through
+                        // the context's ACTIVE memory, and in stream mode every slot shares
+                        // seq 0 (the 2026-12-16 incident). The cells die with the freed pools.
+                        target->prompt.clear();
+                    } else {
+                        // Unified / non-unified: each slot owns its seq_id in the shared
+                        // pool, so prompt_clear()'s seq_rm targets exactly this slot's rows
+                        // (SLOT_ERASE precedent).
+                        target->prompt_clear();
+                        freed_rows = n_tokens_erased; // rows logically freed (= erased tokens)
+                    }
+
+                    // Purge shared prompt-cache entries under the same key (host side).
+                    // Checkpoints are shared_ptr<const ...>: erasing an entry only drops the
+                    // cache's reference; live sharers keep their data. Same-thread mutation,
+                    // same as every other states[] writer.
+                    size_t n_entries_purged = 0;
+                    double host_bytes_purged = 0.0;
+                    if (prompt_cache) {
+                        for (auto it = prompt_cache->states.begin(); it != prompt_cache->states.end(); ) {
+                            if (it->prompt.cache_key == key) {
+                                host_bytes_purged += (double) it->size();
+                                it = prompt_cache->states.erase(it);
+                                ++n_entries_purged;
+                            } else {
+                                ++it;
+                            }
+                        }
+                        if (n_entries_purged > 0) {
+                            prompt_cache->update();
+                        }
+                    }
+
+                    bool reservation_cleared = false;
+                    if (target->slot_table) {
+                        target->slot_table->clear_reservation(target->id);
+                        reservation_cleared = true;
+                    }
+
+                    // The conversation is FORGOTTEN: drop the slot-side owner record and
+                    // the admission record (they describe state that no longer exists).
+                    target->prompt.cache_key.clear();
+                    target->id_admit_task = -1;
+                    target->id_admit_warm = -1;
+
+                    SRV_WRN("[CACHE-DELETE] task %d: slot %d key %.8s - freed %llu rows (%.1f MiB device), "
+                            "erased %zu tokens, purged %zu cache entries (%.1f MiB host), reservation %s\n",
+                            task.id, target->id, key.c_str(),
+                            (unsigned long long) freed_rows, freed_mib,
+                            n_tokens_erased, n_entries_purged, host_bytes_purged / (1024.0 * 1024.0),
+                            reservation_cleared ? "cleared" : "kept");
+
+                    auto res = std::make_unique<server_task_result_cache_delete>();
+                    res->id                  = task.id;
+                    res->id_slot             = target->id;
+                    res->cache_id            = key;
+                    res->stream_mode         = sp.enabled;
+                    res->freed_rows          = freed_rows;
+                    res->freed_mib           = freed_mib;
+                    res->n_tokens_erased     = n_tokens_erased;
+                    res->reservation_cleared = reservation_cleared;
+                    queue_results.send(std::move(res));
+                } break;
             case SERVER_TASK_TYPE_GET_LORA:
                 {
                     // TODO @ngxson : make lora_adapters a dedicated member of server_context
@@ -7747,6 +7901,59 @@ void server_routes::init_routes() {
         GGML_ASSERT(res_task != nullptr);
 
         res->ok(res_task->to_json());
+        return res;
+    };
+
+    // POST /cache/delete?key=<prompt_cache_key> - targeted conversation reclamation
+    // (concepts/cache-delete-endpoint.txt), for the Director/scheduler control plane:
+    // deletes the buffers, prompt state and key reservation a slot holds for ONE
+    // conversation. Row-state semantics (design decision 1): IDLE -> delete; the STOP
+    // race (connection closed, server still finishing its cycle) -> the decode loop
+    // defers the task until the row releases; a truly active conversation -> error.
+    this->post_cache_delete = [this](const server_http_req & req) {
+        auto res = create_response(true); // answer during sleep like /status: honest states, no hangs
+
+        const std::string key = req.get_param("key");
+        if (key.empty()) {
+            res->error(format_error_response("missing 'key' parameter (the prompt_cache_key to delete)", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        if (queue_tasks.is_sleeping()) {
+            // the decode loop is not running - a task would never be processed, and the
+            // per-stream state was already released by the sleep. Report honestly.
+            res->error(format_error_response("server is sleeping; delete not processed", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
+
+        {
+            server_task task(SERVER_TASK_TYPE_CACHE_DELETE);
+            task.id = res->rd.get_new_id();
+            task.prompt_cache_key = key;
+            res->rd.post_task(std::move(task), true); // high priority: reclamation must not wait behind the queue
+        }
+
+        // a task posted right before sleeping is never processed, do not wait for it
+        auto result = res->rd.next([&]{
+            return req.should_stop() || queue_tasks.is_sleeping();
+        });
+        if (!result) {
+            if (req.should_stop()) {
+                // connection was closed
+                GGML_ASSERT(req.should_stop());
+                return res;
+            }
+            res->error(format_error_response("server fell asleep while waiting; delete not processed", ERROR_TYPE_UNAVAILABLE));
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        GGML_ASSERT(dynamic_cast<server_task_result_cache_delete*>(result.get()) != nullptr);
+        res->ok(result->to_json());
         return res;
     };
 
