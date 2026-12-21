@@ -90,6 +90,11 @@ struct stream_mode_state {
     // otherwise it falls back to internal allocation and fails lockstep resize with mem_attn.
     std::vector<std::unique_ptr<llama_stream_pool_allocator>> allocators_dft_idx;
 
+    // Last-reported per-stream allocated size (rows/stream) for the [KV-SUMMARY] change
+    // detector. 0 = slot unbacked or never reported. The summary emits ONLY when this
+    // differs from the current state, so the line appears exactly at allocation changes.
+    std::vector<uint32_t> kv_reported_rows;
+
     // Current active slot index (for tracking which memory is bound)
     int32_t active_slot = -1;
 
@@ -113,85 +118,54 @@ static uint32_t stream_pool_required_cells(uint32_t n_prompt, uint32_t n_chunk) 
     return (((n_prompt + n_headroom) + n_chunk - 1) / n_chunk) * n_chunk;
 }
 
-// Emit [KV-SUMMARY] for ALL pools across ALL streams in stream mode. Shows per-stream
-// occupancy (high-water position, chunk-rounded up), the prompt size that drove this
-// allocation (in chunks), per-pool allocation breakdown (main, indexer, draft,
-// draft-indexer), and the GRAND TOTAL. Called after any resize (admission, decode growth).
-static void server_kv_summary_all_streams(
-        const std::vector<llama_memory_t> & slot_memories,
-        const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocators,
-        const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocators_idx,
-        const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocators_dft,
-        const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & allocators_dft_idx,
-        uint32_t chunk_cells,
-        uint32_t n_prompt) {
+// Emit [KV-SUMMARY] ONLY when some stream's allocated buffer size changed since the
+// last report (Michael, 2026-12-21): one number per stream — all pools of a stream
+// (main/idx/draft/draft-idx) are lockstep-equal in rows, so a single size suffices —
+// summed as A + B + ... + E = T. Change detection lives in sp.kv_reported_rows; the
+// caller polls after admission resizes and at the end of every update_slots() round
+// (decode-time growth inside libllama is invisible until the next poll).
+static void server_kv_summary_check(stream_mode_state & sp) {
+    bool changed = false;
 
-    // Part 1: per-stream occupancy (from memories)
-    std::string occ_sum;
-    uint64_t occ_total = 0;
-    uint32_t n_streams = 0;
-
-    for (const auto & mem : slot_memories) {
-        if (!mem) continue; // slot not backed yet
-
-        const uint32_t pos_high = llama_memory_seq_pos_max(mem, 0);
-        // Round occupancy UP to chunk boundary: this is the memory footprint this stream
-        // actually occupies (a stream with 5K tokens in a 32K chunk costs one full chunk).
-        const uint64_t occ_rounded = ((uint64_t)(pos_high + 1) + chunk_cells - 1) / chunk_cells * chunk_cells;
-
-        occ_total += occ_rounded;
-        char buf[48];
-        snprintf(buf, sizeof(buf), "%s%lluK", occ_sum.empty() ? "" : " + ",
-                 (unsigned long long)(occ_rounded / 1024));
-        occ_sum += buf;
-        n_streams++;
+    for (size_t i = 0; i < sp.slot_memories.size(); i++) {
+        const uint32_t rows = sp.slot_memories[i]
+                ? llama_memory_kv_rows_allocated(sp.slot_memories[i]) : 0;
+        if (i >= sp.kv_reported_rows.size() || sp.kv_reported_rows[i] != rows) {
+            changed = true;
+        }
     }
-
-    // Part 2: prompt size in chunks (the BASE that drove this allocation)
-    const uint64_t prompt_chunks = ((uint64_t)n_prompt + chunk_cells - 1) / chunk_cells;
-
-    // Part 3: per-pool allocation breakdown (from allocators — rows/stream, chunk-aligned)
-    // Use total_bytes / bytes_per_cell_total to get the logical pool size (rows per stream),
-    // NOT cells_allocated() which returns the per-device count (wrong for tensor-split KV).
-    uint64_t total_main = 0, total_idx = 0, total_dft = 0, total_dft_idx = 0;
-
-    auto pool_rows = [](const std::unique_ptr<llama_stream_pool_allocator> & alloc) -> uint64_t {
-        if (!alloc) return 0;
-        const uint64_t bpc = alloc->bytes_per_cell_total();
-        if (bpc == 0) return 0;
-        return alloc->total_bytes() / bpc;  // total bytes / bytes-per-cell = rows/stream
-    };
-
-    for (const auto & alloc : allocators) {
-        total_main += pool_rows(alloc);
-    }
-    for (const auto & alloc : allocators_idx) {
-        total_idx += pool_rows(alloc);
-    }
-    for (const auto & alloc : allocators_dft) {
-        total_dft += pool_rows(alloc);
-    }
-    for (const auto & alloc : allocators_dft_idx) {
-        total_dft_idx += pool_rows(alloc);
-    }
-
-    const uint64_t grand_total = total_main + total_idx + total_dft + total_dft_idx;
-
-    // Part 4: emit the complete picture
-    if (n_streams == 0 && grand_total == 0) {
-        SRV_WRN("[KV-SUMMARY] prompt: %llu chunks | occupied: 0K = 0K | pools: 0K (0 streams, no pools)\n",
-                (unsigned long long)prompt_chunks);
+    if (!changed) {
         return;
     }
 
-    SRV_WRN("[KV-SUMMARY] prompt: %llu chunks (%u tokens) | occupied: %s = %lluK | main: %lluK + idx: %lluK + dft: %lluK + dft-idx: %lluK = %lluK TOTAL (%u stream%s)\n",
-            (unsigned long long)prompt_chunks, n_prompt,
-            occ_sum.c_str(), (unsigned long long)(occ_total / 1024),
-            (unsigned long long)(total_main / 1024),
-            (unsigned long long)(total_idx / 1024),
-            (unsigned long long)(total_dft / 1024),
-            (unsigned long long)(total_dft_idx / 1024),
-            (unsigned long long)(grand_total / 1024),
+    // Build the A + B + ... = T line from the CURRENT state, then record it.
+    std::string parts;
+    uint64_t total = 0;
+    uint32_t n_streams = 0;
+
+    sp.kv_reported_rows.assign(sp.slot_memories.size(), 0);
+    for (size_t i = 0; i < sp.slot_memories.size(); i++) {
+        const uint32_t rows = sp.slot_memories[i]
+                ? llama_memory_kv_rows_allocated(sp.slot_memories[i]) : 0;
+        sp.kv_reported_rows[i] = rows;
+        if (rows == 0) {
+            continue; // unbacked slot: not part of the sum
+        }
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%s%lluK", parts.empty() ? "" : " + ",
+                (unsigned long long)(rows / 1024));
+        parts += buf;
+        total += rows;
+        n_streams++;
+    }
+
+    if (n_streams == 0) {
+        SRV_WRN("[KV-SUMMARY] no backed streams\n");
+        return;
+    }
+
+    SRV_WRN("[KV-SUMMARY] %s = %lluK cells (%u stream%s)\n",
+            parts.c_str(), (unsigned long long)(total / 1024),
             n_streams, n_streams > 1 ? "s" : "");
 }
 
@@ -2270,6 +2244,7 @@ private:
             // but may remain empty (nullptr entries) for non-hybrid models.
             sp.allocators_idx.resize(params_base.n_parallel);
             sp.allocators_dft_idx.resize(params_base.n_parallel);
+            sp.kv_reported_rows.assign(params_base.n_parallel, 0);
 
             SRV_INF("stream: internal pools released; %d slot backing(s) deferred until first use\n",
                     params_base.n_parallel);
@@ -5086,6 +5061,13 @@ private:
                 break; // stop any further processing
             }
         }
+
+        // Per-round [KV-SUMMARY] poll: decode-time KV growth happens inside libllama
+        // (llama-context.cpp decode path) and is invisible to the server mid-round;
+        // this check emits only when some stream's allocation actually changed.
+        if (sp.enabled) {
+            server_kv_summary_check(sp);
+        }
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
@@ -5561,10 +5543,8 @@ private:
                                 SLT_INF(slot, "stream: KV capacity ensured (%u cells for prompt=%u + 4096 headroom)\n",
                                         n_required, n_prompt);
 
-                                // Emit summary for ALL streams after any resize/growth event.
-                                server_kv_summary_all_streams(sp.slot_memories, sp.allocators,
-                                        sp.allocators_idx, sp.allocators_dft, sp.allocators_dft_idx,
-                                        params_base.kv_chunk_size, n_prompt);
+                                // Emit summary iff some stream's allocation changed.
+                                server_kv_summary_check(sp);
                             }
                         }
 
