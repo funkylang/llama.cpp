@@ -232,7 +232,12 @@ bool llama_stream_pool_buffer::stage_resize(uint32_t cells) {
 
     ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft_, nbytes);
     if (!new_buf) {
-        LLAMA_LOG_ERROR("[KV-STAGE-RESIZE-FAIL] device=%s: FAILED to alloc %llu bytes\n",
+        // Not an error: a device whose new region does not fit is the expected
+        // branch point of the two-tier design — resize_kv gives it the Tier-2
+        // detour (evacuate to host, alloc new, restore). Only a FAILED detour or
+        // rollback logs as ERROR. (Production 2026-12-22: an anticipated detour
+        // rescue read as a crash-class event because of this level.)
+        LLAMA_LOG_WARN("[KV-STAGE-RESIZE-FAIL] device=%s: staging alloc of %llu bytes failed - new region does not fit (detour path follows)\n",
                         ggml_backend_buft_name(buft_), (unsigned long long)nbytes);
         return false;
     }
@@ -593,7 +598,7 @@ bool llama_stream_pool_allocator::stage_resize(uint32_t cells) {
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->stage_resize(cells)) {
-            LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to stage resize device %s to %u cells\n",
+            LLAMA_LOG_WARN( "stream-pool-kv: staging resize declined on device %s to %u cells\n",
                    ggml_backend_buft_name(buft), cells);
             all_ok = false;
         }
@@ -615,7 +620,9 @@ bool llama_stream_pool_allocator::stage_resize_partial(uint32_t cells, std::vect
     bool all_ok = true;
     for (auto & [buft, dev_state] : devices_) {
         if (dev_state.buffer && !dev_state.buffer->stage_resize(cells)) {
-            LLAMA_LOG_ERROR( "stream-pool-kv: FAILED to stage resize device %s to %u cells\n",
+            // expected branch, not an error: the caller (resize_kv) gives every
+            // 'failed' device the Tier-2 detour through host RAM
+            LLAMA_LOG_WARN( "stream-pool-kv: device %s does not fit %u cells - Tier-2 detour follows\n",
                    ggml_backend_buft_name(buft), cells);
             failed.push_back(buft);
             all_ok = false;
