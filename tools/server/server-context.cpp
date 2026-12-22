@@ -50,6 +50,47 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// ============================================================================
+// stream_status lifecycle events (negotiated by the client per request)
+// ============================================================================
+// For streaming requests that set "stream_status": true, the server emits
+// lifecycle states as SSE COMMENT lines carrying single-line JSON:
+//
+//     : {"state":"queued","task_id":42,"wait_ms":1500}
+//     : {"state":"prefill","task_id":42,"total":51200,"cache":0,"processed":512,"time_ms":1420}
+//     : {"state":"generating","task_id":42}
+//     : {"state":"error","task_id":42,"message":"..."}   (terminal, then close)
+//
+// Comments are part of the SSE protocol but NOT data events: strict OpenAI
+// clients ignore them entirely (the same mechanism the bare ":\n\n" pings
+// already rely on), so clients that do not negotiate the flag see zero change.
+//
+// HTTP-200 is committed BEFORE the first result for these requests, which fixes
+// the silent-queue timeout class: a queued request now produces traffic from
+// t=0. The cost (accepted by negotiation): errors that would have been a
+// non-stream JSON response must instead ride INSIDE the stream as the terminal
+// error event above — early-200 gives up the "first error is non-stream"
+// invariant by design.
+//
+// Threading discipline: the emitter state below holds REQUEST-OWNED fields only
+// (task id, timing, last progress payload copied out of a result). It never
+// references slots, pools or queue internals; fleet-level counts are not
+// available to the HTTP thread and are deliberately absent from v0 events.
+
+struct stream_status_state {
+    int     task_id       = -1;  // first task id of the request (event payload)
+    int     interval_s    = 5;   // repeat cadence while waiting (-1 = edge event only)
+    int64_t start_ms      = 0;   // acceptance time -> queued events carry wait_ms
+    int64_t last_emit_ms  = 0;   // pacing for prefill repeats (0 = none emitted yet)
+    int     phase         = 0;   // 0 = queued, 1 = prefill, 2 = generating
+    json    last_progress;       // latest prompt_progress payload (prefill repeats)
+};
+
+// one status event as an SSE comment line; json::dump() is single-line by default
+static std::string stream_status_event(const json & ev) {
+    return ": " + ev.dump() + "\n\n";
+}
+
 // Stream mode: create per-slot KV backing for one context — n_parallel allocators
 // (sized from THAT context's own KV layout; initial_cells = 0 means full pool size) plus
 // one allocator-backed memory each. Common to the main and the draft/MTP contexts so
@@ -7283,6 +7324,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     }
 
     int32_t sse_ping_interval = params.sse_ping_interval;
+    int     status_task_id    = -1;   // set when the request negotiates stream_status
+    int     status_interval_s = 5;
 
     try {
         std::vector<server_task> tasks;
@@ -7346,6 +7389,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     (int) task.tokens.size(),
                     task.prompt_cache_key.empty() ? "(no id)" : task.prompt_cache_key.c_str());
             sse_ping_interval = task.params.sse_ping_interval;
+
+            // stream_status negotiation: the first task carries the event identity
+            if (i == 0 && task.params.stream_status) {
+                status_task_id    = task.id;
+                status_interval_s = task.params.status_interval;
+                // progress results are the prefill events' data source; force them
+                // on internally so queued->prefill transitions and payloads exist
+                // without the client also setting return_progress
+                task.params.return_progress = true;
+            }
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -7411,6 +7464,206 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 res->ok(arr);
             }
         }
+    } else if (status_task_id >= 0) {
+        // Negotiated lifecycle status (stream_status): commit the HTTP headers NOW so a
+        // queued request produces traffic from t=0 — this closes the silent-queue
+        // timeout hole. The cost of the early 200 (accepted by negotiation): errors
+        // that would have been a non-stream JSON response instead ride INSIDE the
+        // stream as a terminal {"state":"error"} event, and a stream close without
+        // [DONE] is therefore a terminal error, never a stall.
+        auto st = std::make_shared<stream_status_state>();
+        st->task_id    = status_task_id;
+        st->interval_s = status_interval_s;
+        st->start_ms   = ggml_time_ms();
+
+        res->status       = 200;
+        res->content_type = "text/event-stream";
+        // the queued edge event goes out with the headers (the loop flushes data first)
+        res->data = stream_status_event({
+            {"state",   "queued"},
+            {"task_id", st->task_id},
+            {"wait_ms", 0},
+        });
+
+        const int32_t ping_interval = sse_ping_interval;   // keep-alive backstop while generating
+        res->set_next([res_this = res.get(), st, res_type, ping_interval](std::string & output) -> bool {
+            auto effective_should_stop = [&res_this]() {
+                return res_this->should_stop();
+            };
+
+            try {
+                if (effective_should_stop()) {
+                    return false;
+                }
+
+                if (!res_this->data.empty()) {
+                    // flush a pending event/chunk (queued edge, prefill event, ...)
+                    output = std::move(res_this->data);
+                    res_this->data.clear();
+                    return true;
+                }
+
+                server_response_reader & rd_local = res_this->rd;
+
+                if (!rd_local.has_next()) {
+                    // all results received: the terminal signal follows the response
+                    // type exactly like the non-negotiated streaming path
+                    switch (res_type) {
+                        case TASK_RESPONSE_TYPE_NONE:
+                        case TASK_RESPONSE_TYPE_OAI_RESP:
+                        case TASK_RESPONSE_TYPE_ANTHROPIC:
+                            output = "";
+                            break;
+                        default:
+                            output = "data: [DONE]\n\n";
+                            break;
+                    }
+                    return false;
+                }
+
+                // wait for the next result, waking at status_interval to emit a
+                // wait-state event (queued / prefill repeats); generating-phase
+                // silence falls back to the bare sse ping as keep-alive
+                bool timeout = false;
+                const int64_t start_time = ggml_time_ms();
+                auto result = rd_local.next([&timeout, &start_time, st, ping_interval, &effective_should_stop]() {
+                    if (effective_should_stop()) {
+                        return true;
+                    }
+                    const int64_t waited_ms = ggml_time_ms() - start_time;
+                    if (st->phase < 2 && st->interval_s > 0 &&
+                        waited_ms >= (int64_t) st->interval_s * 1000) {
+                        timeout = true;
+                        return true;
+                    }
+                    if (st->phase >= 2 && ping_interval > 0 &&
+                        waited_ms >= (int64_t) ping_interval * 1000) {
+                        timeout = true;
+                        return true;
+                    }
+                    return false;
+                });
+
+                if (timeout) {
+                    if (st->phase == 0) {
+                        output = stream_status_event({
+                            {"state",   "queued"},
+                            {"task_id", st->task_id},
+                            {"wait_ms", ggml_time_ms() - st->start_ms},
+                        });
+                    } else if (st->phase == 1) {
+                        // prefill repeat: the last known payload — still truthful
+                        // as of the emit time (the decode loop updates it per pass)
+                        json ev = {
+                            {"state",   "prefill"},
+                            {"task_id", st->task_id},
+                        };
+                        if (!st->last_progress.is_null()) {
+                            for (const auto & [key, value] : st->last_progress.items()) {
+                                ev[key] = value;
+                            }
+                        }
+                        output = stream_status_event(ev);
+                    } else {
+                        SRV_DBG("%s", "sending SSE ping\n");
+                        output = ":\n\n";
+                    }
+                    return true;
+                }
+
+                if (result == nullptr) {
+                    SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
+                    GGML_ASSERT(effective_should_stop());
+                    return false; // should_stop condition met
+                }
+
+                // C1: headers are already committed — an error rides INSIDE the
+                // stream as the terminal event, then the stream closes
+                if (result->is_error()) {
+                    const json err_json = result->to_json();
+                    output = stream_status_event({
+                        {"state",   "error"},
+                        {"task_id", st->task_id},
+                        {"type",    json_value(err_json, "type", std::string("server_error"))},
+                        {"message", json_value(err_json, "message", std::string(""))},
+                    });
+                    SRV_DBG("%s", "error received during streaming, terminating stream\n");
+                    return false; // terminate on error
+                }
+
+                GGML_ASSERT(
+                    dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr ||
+                    dynamic_cast<server_task_result_cmpl_final*>  (result.get()) != nullptr
+                );
+                // the final result is NOT a partial — all partial-specific handling
+                // below must be guarded (unguarded access crashed the stream right at
+                // the final result, agency smoke 2026-12-22)
+                auto * partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get());
+
+                if (partial != nullptr) {
+                    if (partial->is_begin) {
+                        // header-trigger twin of the slot start; the prefill edge already
+                        // went out via the forced progress partial — skip as a data chunk
+                        if (st->phase == 0) {
+                            st->phase = 1;
+                        }
+                        output = "";
+                        return true;
+                    }
+
+                    if (partial->is_progress) {
+                        // prefill event: edge on the first one, rate-limited repeats after
+                        st->phase         = 1;
+                        st->last_progress = partial->progress.to_json();
+                        const int64_t now_ms = ggml_time_ms();
+                        if (st->last_emit_ms == 0 ||
+                            (st->interval_s > 0 &&
+                             now_ms - st->last_emit_ms >= (int64_t) st->interval_s * 1000)) {
+                            st->last_emit_ms = now_ms;
+                            json ev = {
+                                {"state",   "prefill"},
+                                {"task_id", st->task_id},
+                            };
+                            for (const auto & [key, value] : st->last_progress.items()) {
+                                ev[key] = value;
+                            }
+                            output = stream_status_event(ev);
+                        } else {
+                            output = "";   // consumed silently: a fresher one follows at the cadence
+                        }
+                        return true;
+                    }
+
+                    // first real generation chunk: transition marker once, then normal chunks
+                    if (st->phase < 2) {
+                        st->phase = 2;
+                        res_this->data = stream_status_event({
+                            {"state",   "generating"},
+                            {"task_id", st->task_id},
+                        });
+                    }
+                }
+
+                json res_json = result->to_json();
+                if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
+                    output = format_anthropic_sse(res_json);
+                } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                    output = format_oai_resp_sse(res_json);
+                } else {
+                    output = format_oai_sse(res_json);
+                }
+                return true;
+
+            } catch (const std::exception & e) {
+                // C1: the stream is committed — the exception surfaces as the terminal event
+                output = stream_status_event({
+                    {"state",   "error"},
+                    {"task_id", st->task_id},
+                    {"message", e.what()},
+                });
+                return false;
+            }
+        });
     } else {
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior

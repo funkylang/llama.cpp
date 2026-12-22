@@ -82,8 +82,13 @@ struct task_params {
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool return_tokens   = false;
     bool return_progress = false;
+    // stream_status: emit lifecycle status as SSE comment lines (queued / prefill /
+    // generating / error) for streaming requests; negotiated by the client, ignored
+    // by non-streaming requests and invisible to clients that do not set it
+    bool stream_status   = false;
 
     int32_t sse_ping_interval = 30; // seconds between SSE comment pings while the stream stays silent, -1 disables
+    int32_t status_interval   = 5;  // seconds between repeated status events for stream_status requests, -1 disables repeats
 
     int32_t n_keep    =  0; // number of tokens to keep from initial prompt
     int32_t n_discard =  0; // number of tokens after n_keep that may be discarded when shifting context, 0 defaults to half

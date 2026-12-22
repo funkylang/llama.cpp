@@ -38,6 +38,12 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
 
     add((new field_bool("return_progress", params.return_progress))
         ->set_desc("Include prompt processing progress events in stream mode"));
+    add((new field_bool("stream_status", params.stream_status))
+        ->set_desc("Emit lifecycle status events (queued / prefill / generating) as SSE comment lines in stream mode; requires stream=true"));
+
+    add((new field_num("status_interval", params.status_interval))
+        ->set_hard_limits(-1, INT32_MAX)
+        ->set_desc("Interval in seconds between repeated status events for stream_status requests, -1 disables repeats (default: 5)"));
 
     add((new field_num("sse_ping_interval", params.sse_ping_interval))
         ->set_hard_limits(-1, INT32_MAX)
@@ -500,6 +506,7 @@ task_params eval_llama_cmpl_schema(
     params.cache_prompt  = params_base.cache_prompt;
     params.antiprompt    = params_base.antiprompt;
     params.sse_ping_interval = params_base.sse_ping_interval;
+    params.status_interval   = params_base.status_interval;
 
     // enabling this will output extra debug information in the HTTP responses from the server
     params.verbose       = params_base.verbosity > 9;
