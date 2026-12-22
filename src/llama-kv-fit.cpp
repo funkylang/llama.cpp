@@ -128,7 +128,8 @@ struct kvfit_cb_ctx {
     const std::vector<std::string> & names;
     const std::vector<uint64_t> & free, & kernels, & base, & reserve, & budget;
     const std::vector<uint64_t> & wts, & ssm_state;
-    const std::vector<uint64_t> & kv_bpc, & mtp_bpc, & buf_bpc, & mtp_buf_bpc;
+    const std::vector<uint64_t> & kv_bpc, & mtp_bpc, & idx_bpc, & mtp_idx_bpc;
+    const std::vector<uint64_t> & buf_bpc, & mtp_buf_bpc;
 };
 
 // render() target for the breakdown: title + box into one stream. The table is
@@ -140,9 +141,9 @@ void kvfit_cb_render(FILE * out, void * vctx) {
     // columns: split-budget ledger (independent of the placement), then the
     // placement-dependent fixed costs, then the per-cell rates (buffers kept
     // separate) and their sum
-    static const char * hdrs[12] = { "free", "kernels", "base-buffer", "reserve", "budget",
+    static const char * hdrs[14] = { "free", "kernels", "base-buffer", "reserve", "budget",
                                      "tensors", "ssm-state", "kv/c", "mtp/c",
-                                     "buf/c", "mbuf/c", "total/c" };
+                                     "idx/c", "midx/c", "buf/c", "mbuf/c", "total/c" };
     const int n_rows = (int)c.names.size() + 1;   // one per GPU + TOTAL
 
     std::vector<std::string> keys;
@@ -150,12 +151,12 @@ void kvfit_cb_render(FILE * out, void * vctx) {
     for (const auto & n : c.names) keys.push_back(n);
     keys.push_back("TOTAL");
 
-    std::vector<long> flat((size_t)n_rows * 12, 0);
+    std::vector<long> flat((size_t)n_rows * 14, 0);
     const auto get = [](const std::vector<uint64_t> & v, size_t g) -> long {
         return (g < v.size()) ? (long)v[g] : 0;
     };
     for (size_t g = 0; g < c.names.size(); ++g) {
-        const size_t o = g * 12;
+        const size_t o = g * 14;
         flat[o + 0] = get(c.free, g);
         flat[o + 1] = get(c.kernels, g);
         flat[o + 2] = get(c.base, g);
@@ -165,23 +166,26 @@ void kvfit_cb_render(FILE * out, void * vctx) {
         flat[o + 6] = get(c.ssm_state, g);
         flat[o + 7] = get(c.kv_bpc, g);
         flat[o + 8] = get(c.mtp_bpc, g);
-        flat[o + 9] = get(c.buf_bpc, g);
-        flat[o + 10] = get(c.mtp_buf_bpc, g);
-        flat[o + 11] = flat[o + 7] + flat[o + 8] + flat[o + 9] + flat[o + 10];
+        flat[o + 9] = get(c.idx_bpc, g);
+        flat[o + 10] = get(c.mtp_idx_bpc, g);
+        flat[o + 11] = get(c.buf_bpc, g);
+        flat[o + 12] = get(c.mtp_buf_bpc, g);
+        flat[o + 13] = flat[o + 7] + flat[o + 8] + flat[o + 9] + flat[o + 10]
+                     + flat[o + 11] + flat[o + 12];
     }
-    // TOTAL row: column sums (total/c = sum of the four per-cell columns)
-    for (int col = 0; col < 12; ++col) {
+    // TOTAL row: column sums (total/c = sum of the six per-cell columns)
+    for (int col = 0; col < 14; ++col) {
         long t = 0;
-        for (size_t g = 0; g < c.names.size(); ++g) t += flat[g * 12 + col];
-        flat[(size_t)(c.names.size()) * 12 + col] = t;
+        for (size_t g = 0; g < c.names.size(); ++g) t += flat[g * 14 + col];
+        flat[(size_t)(c.names.size()) * 14 + col] = t;
     }
 
     std::vector<const long *> row_ptrs(n_rows);
-    for (int r = 0; r < n_rows; ++r) row_ptrs[r] = flat.data() + (size_t)r * 12;
+    for (int r = 0; r < n_rows; ++r) row_ptrs[r] = flat.data() + (size_t)r * 14;
     std::vector<const char *> keys_arr(n_rows);
     for (int r = 0; r < n_rows; ++r) keys_arr[r] = keys[r].c_str();
 
-    print_table(out, n_rows, 12, hdrs, keys_arr.data(), "device", row_ptrs.data(), nullptr, true);
+    print_table(out, n_rows, 14, hdrs, keys_arr.data(), "device", row_ptrs.data(), nullptr, true);
 }
 } // anonymous namespace
 
@@ -326,9 +330,38 @@ struct kvfit_rate_info {
     uint64_t kv_bytes_per_cell = 0; int n_attn_layers = 0; // attention KV pool
     uint64_t ssm_bytes_per_row = 0; int n_ssm_layers = 0;  // recurrent state, per checkpoint row
     uint64_t mtp_kv_bytes_per_cell = 0; int n_mtp_layers = 0; // nextn KV pool (MTP draft)
+    uint64_t idx_bytes_per_cell = 0; int n_idx_layers = 0;         // indexer cache (hybrid_idx models)
+    uint64_t mtp_idx_bytes_per_cell = 0; int n_mtp_idx_layers = 0; // indexer cache, MTP draft context
     bool main_ctx = false;   // main context runs attention on this device (trunk layers)
     bool mtp_ctx  = false;   // MTP draft context runs on this device (nextn layers, when measured)
 };
+
+// Indexer-cache row bytes for one layer, mirroring the hybrid_idx creation filters
+// (llama-model.cpp): the Qwen4 family runs QSA on every dense-attention (non-recurrent)
+// trunk layer; Kimi-K31 and GLM5-next only on layers flagged is_indexer_full. The cache
+// is MQA with a single key head of indexer_head_size * k-pool slots and carries no V
+// tensor (the MLA trick in llama_memory_hybrid_idx), so the row is just type_k over
+// that width. mtp_ctx selects the draft-context filters: Qwen4 and GLM5-next give the
+// MTP block its own indexer; Kimi-K31's creation path defines no separate draft filter,
+// so its draft context charges nothing here (any such bytes stay in the kernels residual).
+static uint64_t kvfit_idx_row_bytes(const llama_model & model, ggml_type type_k,
+                                    uint32_t il, bool mtp_ctx) {
+    const auto & hp = model.hparams;
+    if (hp.indexer_head_size == 0) return 0;
+    const llm_arch arch = model.arch;
+    const uint32_t n_layer = hp.n_layer();
+    const bool trunk_indexed = (arch == LLM_ARCH_QWEN4EXP)
+                             ? (il < n_layer && !hp.is_recr(il))
+                             : (il < n_layer && !hp.is_recr(il) && hp.is_indexer_full(il));
+    const bool indexed = mtp_ctx
+                       ? (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT)
+                             && il >= n_layer
+                       : trunk_indexed;
+    if (!indexed) return 0;
+    const uint32_t row_elems = hp.indexer_head_size
+                             * (hp.indexer_kpool > 0 ? hp.indexer_kpool_row : 1);
+    return ggml_row_size(type_k, row_elems);
+}
 
 static std::vector<kvfit_rate_info> kvfit_compute_rates(const llama_model * model,
                                                         const std::vector<kvfit_dev_usage> & usage,
@@ -350,6 +383,11 @@ static std::vector<kvfit_rate_info> kvfit_compute_rates(const llama_model * mode
                 if (!hp.is_mla()) cb += (uint64_t)ggml_row_size(type_v, ev);
                 out[i].mtp_kv_bytes_per_cell += cb;
                 ++out[i].n_mtp_layers;
+                const uint64_t idx_cb = kvfit_idx_row_bytes(*model, type_k, (uint32_t)il, true);
+                if (idx_cb > 0) {
+                    out[i].mtp_idx_bytes_per_cell += idx_cb;
+                    ++out[i].n_mtp_idx_layers;
+                }
                 out[i].mtp_ctx = true;   // MTP draft context computes on this device
                 continue;
             }
@@ -371,6 +409,13 @@ static std::vector<kvfit_rate_info> kvfit_compute_rates(const llama_model * mode
                 ++out[i].n_attn_layers;
                 out[i].main_ctx = true;   // main context computes on this device
             }
+            // the indexer cache is a separate per-cell allocation on hybrid_idx models
+            // (mem_idx), independent of the attention KV accounting above
+            const uint64_t idx_cb = kvfit_idx_row_bytes(*model, type_k, (uint32_t)il, false);
+            if (idx_cb > 0) {
+                out[i].idx_bytes_per_cell += idx_cb;
+                ++out[i].n_idx_layers;
+            }
         }
     }
     return out;
@@ -388,6 +433,8 @@ struct kvfit_layer_cost {
     uint64_t weights = 0;       // tensor bytes for this layer (GGUF metadata)
     uint64_t kv_bpc  = 0;       // KV-cache bytes per cell, main pool (attention layers)
     uint64_t mtp_kv_bpc = 0;    // KV-cache bytes per cell, MTP draft pool (nextn layers)
+    uint64_t idx_bpc = 0;       // indexer-cache bytes per cell, main pool (hybrid_idx models)
+    uint64_t mtp_idx_bpc = 0;   // indexer-cache bytes per cell, MTP draft pool
     uint64_t ssm_state = 0;     // recurrent checkpoint state (rows x row-set), else 0
 };
 
@@ -425,6 +472,13 @@ static std::vector<kvfit_layer_cost> kvfit_compute_layer_costs(const llama_model
                 out[il].kv_bpc = cb;
             }
         }
+        // indexer cache rows follow the same layer placement (mem_idx is a
+        // llama_kv_cache over the filtered layers)
+        if (il >= n_nextn_first) {
+            out[il].mtp_idx_bpc = kvfit_idx_row_bytes(*model, type_k, il, true);
+        } else {
+            out[il].idx_bpc = kvfit_idx_row_bytes(*model, type_k, il, false);
+        }
     }
     return out;
 }
@@ -454,7 +508,9 @@ static std::vector<size_t> kvfit_greedy_walk(uint32_t n_blocks,
         uint64_t used = 0;
         while (il < nl) {
             const uint64_t cost = layers[il].weights + cells * (layers[il].kv_bpc
-                                                               + layers[il].mtp_kv_bpc)
+                                                               + layers[il].mtp_kv_bpc
+                                                               + layers[il].idx_bpc
+                                                               + layers[il].mtp_idx_bpc)
                                 + layers[il].ssm_state;
             if (used + cost > capacity) break;   // hand over at il
             used += cost;
@@ -482,10 +538,13 @@ static bool kvfit_print_cost_breakdown(const struct llama_kv_fit_params * params
                                        const std::vector<uint64_t> & ssm_state,
                                        const std::vector<uint64_t> & kv_bpc,
                                        const std::vector<uint64_t> & mtp_bpc,
+                                       const std::vector<uint64_t> & idx_bpc,
+                                       const std::vector<uint64_t> & mtp_idx_bpc,
                                        const std::vector<uint64_t> & buf_bpc,
                                        const std::vector<uint64_t> & mtp_buf_bpc) {
     kvfit_cb_ctx ctx = { title, names, free, kernels, base, reserve, budget,
-                         wts, ssm_state, kv_bpc, mtp_bpc, buf_bpc, mtp_buf_bpc };
+                         wts, ssm_state, kv_bpc, mtp_bpc, idx_bpc, mtp_idx_bpc,
+                         buf_bpc, mtp_buf_bpc };
     return kvfit_emit_block(params, kvfit_cb_render, &ctx);
 }
 
@@ -520,13 +579,16 @@ static bool kvfit_try_place(uint32_t n_blocks,
     // prefix sums over layers: O(1) range queries for each cost component.
     const size_t nl = layers.size();
     std::vector<uint64_t> p_wss(nl + 1, 0), p_kv(nl + 1, 0), p_mtp(nl + 1, 0),
-                         p_wts(nl + 1, 0), p_ssm(nl + 1, 0);
+                         p_wts(nl + 1, 0), p_ssm(nl + 1, 0),
+                         p_idx(nl + 1, 0), p_mtp_idx(nl + 1, 0);
     for (size_t i = 0; i < nl; ++i) {
-        p_wss[i + 1] = p_wss[i] + layers[i].weights + layers[i].ssm_state;
-        p_kv[i + 1]  = p_kv[i]  + layers[i].kv_bpc;         // main KV pool cells
-        p_mtp[i + 1] = p_mtp[i] + layers[i].mtp_kv_bpc;     // MTP draft pool cells (nextn)
-        p_wts[i + 1] = p_wts[i] + layers[i].weights;
-        p_ssm[i + 1] = p_ssm[i] + layers[i].ssm_state;
+        p_wss[i + 1]     = p_wss[i] + layers[i].weights + layers[i].ssm_state;
+        p_kv[i + 1]      = p_kv[i]  + layers[i].kv_bpc;         // main KV pool cells
+        p_mtp[i + 1]     = p_mtp[i] + layers[i].mtp_kv_bpc;     // MTP draft pool cells (nextn)
+        p_idx[i + 1]     = p_idx[i] + layers[i].idx_bpc;        // indexer cache, main pool
+        p_mtp_idx[i + 1] = p_mtp_idx[i] + layers[i].mtp_idx_bpc; // indexer cache, MTP draft
+        p_wts[i + 1]     = p_wts[i] + layers[i].weights;
+        p_ssm[i + 1]     = p_ssm[i] + layers[i].ssm_state;
     }
 
     // candidate placement for this n: the shared greedy walk, gated on every
@@ -547,12 +609,16 @@ static bool kvfit_try_place(uint32_t n_blocks,
             used = (p_wss[nl] - p_wss[first_layer])
                  + cells * (p_kv[nl] - p_kv[first_layer])
                  + cells * (p_mtp[nl] - p_mtp[first_layer])
+                 + cells * (p_idx[nl] - p_idx[first_layer])
+                 + cells * (p_mtp_idx[nl] - p_mtp_idx[first_layer])
                  + r_bufs
                  + last_gpu_extra;
         } else if (last_layer > first_layer) {
             used = (p_wss[last_layer] - p_wss[first_layer])
                  + cells * (p_kv[last_layer] - p_kv[first_layer])
                  + cells * (p_mtp[last_layer] - p_mtp[first_layer])
+                 + cells * (p_idx[last_layer] - p_idx[first_layer])
+                 + cells * (p_mtp_idx[last_layer] - p_mtp_idx[first_layer])
                  + r_bufs;
         } else {
             used = r_bufs;   // empty range still pays its compute buffers
@@ -572,9 +638,23 @@ static bool kvfit_try_place(uint32_t n_blocks,
         const uint64_t ssm = has_layers ? (p_ssm[shown_last + 1] - p_ssm[first_layer]) : 0;
         const uint64_t kv_bpc  = has_layers ? (p_kv[shown_last + 1] - p_kv[first_layer]) : 0;
         const uint64_t mtp_bpc = has_layers ? (p_mtp[shown_last + 1] - p_mtp[first_layer]) : 0;
+        const uint64_t idx_bpc     = has_layers ? (p_idx[shown_last + 1] - p_idx[first_layer])
+                                                + (p_mtp_idx[shown_last + 1] - p_mtp_idx[first_layer]) : 0;
         const uint64_t cache   = cells * kv_bpc;
         const uint64_t mtp     = cells * mtp_bpc;
+        const uint64_t idx     = cells * idx_bpc;
         const uint64_t buffers = r_bufs;
+        // the idx term only appears for hybrid_idx models — logs of other models
+        // stay byte-identical to the pre-idx format
+        std::string idx_line;
+        if (idx_bpc > 0) {
+            char ib[128];
+            snprintf(ib, sizeof ib,
+                     "            idx       = cells(%llu) x bpc(%llu) = %llu\n",
+                     (unsigned long long)cells, (unsigned long long)idx_bpc,
+                     (unsigned long long)idx);
+            idx_line = ib;
+        }
 
         const bool fits = (used <= budgets[g]);   // overflow-safe: all terms fit in uint64_t
 
@@ -595,19 +675,21 @@ static bool kvfit_try_place(uint32_t n_blocks,
                  (unsigned long long)((g < buf_bpc.size()) ? buf_bpc[g] : 0),
                  (unsigned long long)buffers);
         rec += b;
+        rec += idx_line;
+        const std::string idx_term = (idx > 0) ? (" + idx(" + std::to_string(idx) + ")") : "";
         if (fits) {
-            snprintf(b, sizeof b, "            used      = tensors(%llu) + swa/ssm(%llu) + cache(%llu) + mtp(%llu) + buffers(%llu) = %llu\n"
+            snprintf(b, sizeof b, "            used      = tensors(%llu) + swa/ssm(%llu) + cache(%llu) + mtp(%llu)%s + buffers(%llu) = %llu\n"
                                   "            not used  = budget(%llu) - used(%llu) = %llu\n",
                      (unsigned long long)wts, (unsigned long long)ssm,
-                     (unsigned long long)cache, (unsigned long long)mtp,
+                     (unsigned long long)cache, (unsigned long long)mtp, idx_term.c_str(),
                      (unsigned long long)buffers, (unsigned long long)used,
                      (unsigned long long)budgets[g], (unsigned long long)used,
                      (unsigned long long)(budgets[g] - used));
         } else {
-            snprintf(b, sizeof b, "            used      = tensors(%llu) + swa/ssm(%llu) + cache(%llu) + mtp(%llu) + buffers(%llu) = %llu\n"
+            snprintf(b, sizeof b, "            used      = tensors(%llu) + swa/ssm(%llu) + cache(%llu) + mtp(%llu)%s + buffers(%llu) = %llu\n"
                                   "            over limit = used(%llu) - budget(%llu) = %llu\n",
                      (unsigned long long)wts, (unsigned long long)ssm,
-                     (unsigned long long)cache, (unsigned long long)mtp,
+                     (unsigned long long)cache, (unsigned long long)mtp, idx_term.c_str(),
                      (unsigned long long)buffers, (unsigned long long)used,
                      (unsigned long long)used, (unsigned long long)budgets[g],
                      (unsigned long long)(used - budgets[g]));
@@ -1143,7 +1225,10 @@ static bool kvfit_measure(const char * path,
             const auto t = ggml_backend_dev_type(dev);
             if (!(t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU)) continue;
             const uint64_t mtp_bpc = measure_mtp ? rates_now[i].mtp_kv_bytes_per_cell : 0;
-            const uint64_t need_i = (uint64_t)n_ctx_measure * (rates_now[i].kv_bytes_per_cell + mtp_bpc);
+            const uint64_t idx_bpc = rates_now[i].idx_bytes_per_cell
+                                   + (measure_mtp ? rates_now[i].mtp_idx_bytes_per_cell : 0);
+            const uint64_t need_i = (uint64_t)n_ctx_measure
+                                  * (rates_now[i].kv_bytes_per_cell + mtp_bpc + idx_bpc);
             if (need_i > scan_now[i].free_bytes) {
                 LLAMA_LOG_ERROR("kvfit: warmup KV pool too large — GPU %zu needs %llu B for %u pool cells but only %llu B free\n",
                                 i, (unsigned long long)need_i, n_ctx_measure,
@@ -1602,6 +1687,7 @@ static kvfit_plan kvfit_plan_compute(const char * path,
     }
     std::vector<uint64_t> d_delta(nd_gpus), d_weights(nd_gpus), d_probe_kv(nd_gpus), d_kernels(nd_gpus);
     std::vector<uint64_t> d_ssm_bpr(nd_gpus, 0), d_kv_bpc(nd_gpus, 0), d_mtp_bpc(nd_gpus, 0);
+    std::vector<uint64_t> d_idx_bpc(nd_gpus, 0), d_mtp_idx_bpc(nd_gpus, 0);
     std::vector<uint64_t> d_base(nd_gpus, 0);   // base-buffer per GPU (width-0 intercept of the measured compute buffers)
 
     // Compute-buffer rates per pool cell: main context + MTP draft context as
@@ -1634,6 +1720,11 @@ static kvfit_plan kvfit_plan_compute(const char * path,
             const uint64_t weights = i < meas.usage.size() ? meas.usage[i].bytes : 0;
             const uint64_t kv_bpc  = i < meas.rates.size() ? meas.rates[i].kv_bytes_per_cell : 0;
             const uint64_t mtp_bpc = (mtp_measured && i < meas.rates.size()) ? meas.rates[i].mtp_kv_bytes_per_cell : 0;
+            // indexer-cache rates: the probe contexts allocate mem_idx through the same
+            // creation path, so their bytes are part of the measured delta — accounting
+            // them here keeps them out of the kernels residual (they used to leak in)
+            const uint64_t idx_bpc     = i < meas.rates.size() ? meas.rates[i].idx_bytes_per_cell : 0;
+            const uint64_t mtp_idx_bpc = (mtp_measured && i < meas.rates.size()) ? meas.rates[i].mtp_idx_bytes_per_cell : 0;
             const uint64_t ssm_bpr = i < meas.rates.size() ? meas.rates[i].ssm_bytes_per_row : 0;
 
             // Compute buffers live at probe width, read directly from the
@@ -1649,7 +1740,7 @@ static kvfit_plan kvfit_plan_compute(const char * path,
             // measured). Unified pools are shared across streams — streams do not
             // multiply the size. SSM state rows: charged here AND in the upper
             // limit, at the deployment's planned row count.
-            d_probe_kv[gi] = probe_cells * (kv_bpc + mtp_bpc);
+            d_probe_kv[gi] = probe_cells * (kv_bpc + mtp_bpc + idx_bpc + mtp_idx_bpc);
             const uint64_t ssm_alloc = (uint64_t)state_rows * ssm_bpr;
 
             // kernels = residual overhead after subtracting everything else that
@@ -1670,11 +1761,13 @@ static kvfit_plan kvfit_plan_compute(const char * path,
 
             d_base[gi] = base_main + base_mtp;
 
-            d_delta[gi]   = delta;
-            d_weights[gi] = weights;
-            d_ssm_bpr[gi] = ssm_bpr;
-            d_kv_bpc[gi]  = kv_bpc;
-            d_mtp_bpc[gi] = mtp_bpc;
+            d_delta[gi]       = delta;
+            d_weights[gi]     = weights;
+            d_ssm_bpr[gi]     = ssm_bpr;
+            d_kv_bpc[gi]      = kv_bpc;
+            d_mtp_bpc[gi]     = mtp_bpc;
+            d_idx_bpc[gi]     = idx_bpc;
+            d_mtp_idx_bpc[gi] = mtp_idx_bpc;
 
             if (params->options & LLAMA_KV_FIT_DEBUG) {
                 LLAMA_LOG_PLANNING("        %s: delta=%llu weights=%llu probe-KV=%llu "
@@ -1682,7 +1775,8 @@ static kvfit_plan kvfit_plan_compute(const char * path,
                                    ggml_backend_dev_name(dev),
                                    (unsigned long long)d_delta[gi], (unsigned long long)d_weights[gi],
                                    (unsigned long long)d_probe_kv[gi],
-                                   (unsigned long long)probe_cells, (unsigned long long)(kv_bpc + mtp_bpc),
+                                   (unsigned long long)probe_cells,
+                                   (unsigned long long)(kv_bpc + mtp_bpc + idx_bpc + mtp_idx_bpc),
                                    (unsigned long long)ssm_alloc,
                                    (unsigned long long)compute_lo_probe,
                                    (unsigned long long)d_kernels[gi]);
@@ -1740,7 +1834,8 @@ static kvfit_plan kvfit_plan_compute(const char * path,
             total_budget  += budget;
             total_weights += (int64_t)d_weights[gi];
             ssm_per_row_total += d_ssm_bpr[gi];
-            cell_size_total   += d_kv_bpc[gi] + d_mtp_bpc[gi] + bufs_bpc[gi];
+            cell_size_total   += d_kv_bpc[gi] + d_mtp_bpc[gi]
+                               + d_idx_bpc[gi] + d_mtp_idx_bpc[gi] + bufs_bpc[gi];
 
             LLAMA_LOG_PLANNING("        %s:\n", names.back().c_str());
             if (params->margins) {
@@ -1774,7 +1869,7 @@ static kvfit_plan kvfit_plan_compute(const char * path,
         }
         kvfit_print_cost_breakdown(params, "cost breakdown [provisional split]", names, frees, d_kernels, d_base,
                                    reserves, budgets, d_weights, ssm_states,
-                                   d_kv_bpc, d_mtp_bpc, buf_bpc, mtp_buf_bpc);
+                                   d_kv_bpc, d_mtp_bpc, d_idx_bpc, d_mtp_idx_bpc, buf_bpc, mtp_buf_bpc);
     }
 
     // ---- theoretical upper limit: the perfect-split ceiling ----------------------
@@ -1886,14 +1981,17 @@ static kvfit_plan kvfit_plan_compute(const char * path,
     {
         const size_t nd = plan.first_layer.size();
         std::vector<uint64_t> p_wts(nd, 0), p_ssm(nd, 0), p_kv(nd, 0), p_mtp(nd, 0);
+        std::vector<uint64_t> p_idx(nd, 0), p_mtp_idx(nd, 0);
         for (size_t g = 0; g < nd; ++g) {
             const int a = plan.first_layer[g];
             const int b = (g + 1 < nd) ? plan.first_layer[g + 1] : (int)plan.n_layer_all;
             for (int l = a; l < b; ++l) {
-                p_wts[g] += layer_costs[l].weights;
-                p_ssm[g] += layer_costs[l].ssm_state;
-                p_kv[g]  += layer_costs[l].kv_bpc;
-                p_mtp[g] += layer_costs[l].mtp_kv_bpc;
+                p_wts[g]     += layer_costs[l].weights;
+                p_ssm[g]     += layer_costs[l].ssm_state;
+                p_kv[g]      += layer_costs[l].kv_bpc;
+                p_mtp[g]     += layer_costs[l].mtp_kv_bpc;
+                p_idx[g]     += layer_costs[l].idx_bpc;
+                p_mtp_idx[g] += layer_costs[l].mtp_idx_bpc;
             }
         }
         // the last GPU also takes the global tensors (norm + output / lm_head);
@@ -1902,7 +2000,7 @@ static kvfit_plan kvfit_plan_compute(const char * path,
         kvfit_print_cost_breakdown(params, (nd_gpus >= 2) ? "cost breakdown [final plan]" : "cost breakdown [plan]",
                                    plan.names, frees, d_kernels, d_base,
                                    reserves, budgets, p_wts, p_ssm,
-                                   p_kv, p_mtp, buf_bpc, mtp_buf_bpc);
+                                   p_kv, p_mtp, p_idx, p_mtp_idx, buf_bpc, mtp_buf_bpc);
     }
 
     // ---- Verification run: prove the plan works at runtime (opt-in) ----------
