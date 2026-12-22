@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-22 20:31:04 Log anticipated staging declines as warnings, not errors"
+#define FORK_VERSION "2026-12-22 21:26:32 Price precheck per pool and make detour admissions keepable"

@@ -463,7 +463,8 @@ static size_t server_host_ram_available() {
     return 0;
 }
 
-// Per-device VRAM fit for a stream-pool grow (per-buffer-ram-detour-concept.txt D5/D7).
+// Per-device VRAM fit for a stream-pool grow (per-buffer-ram-detour-concept.txt D5/D7,
+// hardened after the 2026-12-22 capacity deadlock: concepts/precheck-deadlock-2026-12-22.txt).
 //
 // The aggregate check above cannot see per-device scarcity: a grow OOMs when ONE device
 // cannot hold its share of the new region even though the total free across devices looks
@@ -475,29 +476,41 @@ static size_t server_host_ram_available() {
 //     the net consumption is only the marginal rows (need - have), which is what later
 //     pools still see as free.
 //   - Within one pool the devices stage together and commit all-or-nothing: if ANY device
-//     of the pool is short, the pool does not resize and nothing is deducted for it.
+//     of the pool is short, that pool takes the Tier-2 detour path instead — and its
+//     device-side delta feasibility is checked HERE (free-after-reserve >= growth delta,
+//     deducted sequentially as pairs are planned), so a "RAM detour expected" admission
+//     is keepable by construction. A detour that would miss by the leftover is exactly
+//     the near-miss class this prevents: the caller evicts or refuses instead.
+//   - Each pool is priced against its OWN allocated rows (main pair vs draft pair): the
+//     four pools diverge after any declined resize (a committed main grow plus a rolled-
+//     back draft pair was precisely the 2026-12-22 deadlock state), and a single handle's
+//     row count once made a draft-short row read as "warm-resume, no growth".
 //   - CPU-resident pairs are skipped (host RAM is not the contended resource — same guard
 //     as the aggregate check).
 struct server_vram_fit {
     bool        all_fit  = true; // every resizing pool fits on every device it spans
     size_t      shadow_bytes = 0; // live bytes the SHORT pairs would evacuate if they detour (host RAM need)
+    // Device-side feasibility of the Tier-2 plan: a detour GROW frees the old region
+    // and then allocates a LARGER new one, so success needs free-after-reserve >= delta
+    // per short pair (the freed bytes can never cover their own delta). When this is
+    // set, a "RAM detour expected" admission would be a near-miss by construction —
+    // the caller must evict or refuse instead (2026-12-22 production deadlock:
+    // draft-idx missed its detour alloc by exactly the 16 MiB growth delta).
+    bool        detour_infeasible = false;
     std::string failures;        // one line per short pair, for the log
 };
 
 static server_vram_fit server_check_vram_per_device(
         float keep_free_ratio,
-        uint32_t need_rows,  // chunk-rounded rows the pools must reach (prompt + headroom)
-        uint32_t have_rows,  // rows currently allocated (pools are designed to move in lockstep)
+        uint32_t need_rows,     // chunk-rounded rows the pools must reach (prompt + headroom)
+        uint32_t have_rows_main, // rows the main memory pair (main + main-idx) holds
+        uint32_t have_rows_draft,// rows the draft memory pair (draft + draft-idx) holds
         const std::vector<std::pair<const char *, const llama_stream_pool_allocator *>> & pools) {
 
     server_vram_fit res;
 
-    if (need_rows <= have_rows) {
-        return res; // nothing resizes: warm resume, no growth
-    }
-
-    const float ratio       = std::max(0.0f, keep_free_ratio);
-    const uint64_t marginal = uint64_t(need_rows) - have_rows;
+    const float ratio = std::max(0.0f, keep_free_ratio);
+    bool any_growth = false;
 
     // remaining usable free VRAM per GPU device (keep-free reserve applied)
     std::map<ggml_backend_dev_t, size_t> free_rem;
@@ -515,6 +528,15 @@ static server_vram_fit server_check_vram_per_device(
         if (!alloc) {
             continue;
         }
+        // the draft pools belong to the draft memory pair; price them against ITS rows
+        const bool        is_draft = strncmp(pool_name, "draft", 5) == 0;
+        const uint32_t   have_rows = is_draft ? have_rows_draft : have_rows_main;
+        if (need_rows <= have_rows) {
+            continue; // this pool is already warm — it costs nothing here
+        }
+        any_growth = true;
+
+        const uint64_t marginal = uint64_t(need_rows) - have_rows;
         const auto dev_bpcs = alloc->device_bytes_per_cell();
 
         // pass 1: does EVERY device of this pool have room for its FULL new region?
@@ -543,9 +565,9 @@ static server_vram_fit server_check_vram_per_device(
             }
         }
 
-        // pass 2: the pool commits only when all of its devices fit; net consumption is
-        // then the marginal rows alone (the old regions are freed at commit).
         if (pool_ok) {
+            // pass 2: the pool commits on every device; net consumption afterwards is
+            // the marginal rows alone (the old regions are freed at commit).
             for (const auto & [buft, bpc] : dev_bpcs) {
                 const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
                 const auto it_free = free_rem.find(dev);
@@ -555,10 +577,40 @@ static server_vram_fit server_check_vram_per_device(
                 it_free->second -= static_cast<size_t>(marginal * bpc);
             }
         } else {
-            res.all_fit = false; // failed stage allocates nothing: no deduction for this pool
+            // Tier-1 does not fit somewhere — the D5 verdict below decides between
+            // detour and refusal. Mark Tier-1 as not covering the task, then price
+            // the detour plan device-by-device so the admission stays keepable:
+            res.all_fit = false;
+            for (const auto & [buft, bpc] : dev_bpcs) {
+                const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                const auto it_free = free_rem.find(dev);
+                if (it_free == free_rem.end()) {
+                    continue; // CPU-resident: host RAM, not a VRAM constraint
+                }
+                const uint64_t delta = marginal * bpc;
+                if (it_free->second >= delta) {
+                    // feasible: the evac frees the old region, the new one needs only
+                    // the delta on top of what is free. Deduct sequentially so later
+                    // pools see the real remaining headroom.
+                    it_free->second -= static_cast<size_t>(delta);
+                } else {
+                    res.detour_infeasible = true;
+                    char buf[256];
+                    snprintf(buf, sizeof(buf),
+                            "  %s on %s: detour grow needs %.0f MiB headroom after reserve, only %.0f MiB available\n",
+                            pool_name, ggml_backend_dev_name(dev),
+                            (double)delta / (1024.0 * 1024.0),
+                            (double)it_free->second / (1024.0 * 1024.0));
+                    res.failures += buf;
+                }
+            }
         }
     }
 
+    if (!any_growth) {
+        // every pool of the row is already warm — nothing resizes
+        return res;
+    }
     return res;
 }
 
@@ -4045,10 +4097,18 @@ private:
                         // task on a slot (pools are created lazily at bind time).
                         std::vector<std::pair<const char *, const llama_stream_pool_allocator *>> grow_pools;
                         uint32_t have_rows = 0;
+                        uint32_t have_rows_draft = 0;
                         bool per_device_mode = false;
 
                         if (warm_known && sp.slot_memories[id_slot_plan]) {
                             have_rows = llama_memory_kv_rows_allocated(sp.slot_memories[id_slot_plan]);
+                            // the draft pools can DIVERGE from the main pair after any
+                            // declined resize (2026-12-22 deadlock: main grown, draft rolled
+                            // back) — price them against their own memory handle's rows
+                            have_rows_draft = (id_slot_plan < (int) sp.slot_memories_dft.size() &&
+                                               sp.slot_memories_dft[id_slot_plan])
+                                    ? llama_memory_kv_rows_allocated(sp.slot_memories_dft[id_slot_plan])
+                                    : have_rows;   // no draft backing: those pools are absent anyway
 
                             const auto alloc_at = [](const std::vector<std::unique_ptr<llama_stream_pool_allocator>> & v, size_t i)
                                     -> const llama_stream_pool_allocator * {
@@ -4073,10 +4133,10 @@ private:
                             const uint32_t marginal = cells_needed > have_rows ? cells_needed - have_rows : 0;
                             bytes_needed = static_cast<size_t>(marginal) * bytes_per_cell_total;
 
-                            LOG_INF("[VRAM-PRECHECK] task %d: marginal=%zu MiB (full=%.2f MiB, row %d holds %u/%u rows, warm=%d tokens): %s\n",
+                            LOG_INF("[VRAM-PRECHECK] task %d: marginal=%zu MiB (full=%.2f MiB, row %d holds %u/%u rows main, %u draft, warm=%d tokens): %s\n",
                                     id_task, bytes_needed / (1024 * 1024),
                                     (double) cells_needed * bytes_per_cell_total / (1024.0 * 1024.0),
-                                    id_slot_plan, have_rows, cells_needed, warm_tokens,
+                                    id_slot_plan, have_rows, cells_needed, have_rows_draft, warm_tokens,
                                     bytes_needed == 0 ? "warm-resume, no growth" : "marginal");
                         }
 
@@ -4086,15 +4146,17 @@ private:
                         // aggregate otherwise. Re-queried after every eviction (free VRAM moves).
                         auto vram_fits = [&]() -> server_vram_fit {
                             if (per_device_mode) {
-                                return server_check_vram_per_device(ratio, cells_needed, have_rows, grow_pools);
+                                return server_check_vram_per_device(ratio, cells_needed,
+                                                                    have_rows, have_rows_draft, grow_pools);
                             }
                             // Aggregate mode (no backing yet): no detour verdict — a fresh pool
                             // has nothing to evacuate; a VRAM shortfall here is a real refusal.
-                            return { server_check_vram_available(ratio, bytes_needed), 0, "" };
+                            return { server_check_vram_available(ratio, bytes_needed), 0, false, "" };
                         };
 
                         auto fit0 = vram_fits();
                         if (!fit0.all_fit && per_device_mode && fit0.shadow_bytes > 0 &&
+                                !fit0.detour_infeasible &&
                                 server_host_ram_available() >= fit0.shadow_bytes) {
                             // D5 middle verdict: VRAM is short for the Tier-1 staging of some
                             // (pool, device) pairs, but host RAM can cover their detour shadows.
