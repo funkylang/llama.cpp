@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-22 21:26:32 Price precheck per pool and make detour admissions keepable"
+#define FORK_VERSION "2026-12-24 12:44:05 Add [VRAM-PROBE] diagnostic to per-device precheck"

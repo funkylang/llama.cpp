@@ -522,6 +522,15 @@ static server_vram_fit server_check_vram_per_device(
         size_t free_bytes, total_bytes;
         ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
         free_rem[dev] = static_cast<size_t>(static_cast<float>(free_bytes) * (1.0f - ratio));
+        // [VRAM-PROBE] raw driver-free vs reserve-adjusted value per device. Diagnostic:
+        // the 2026-12-23 503 storm reported "only 1 MiB available" on ROCm2 while
+        // rocm-smi showed ~17 GiB free; this line shows whether the divergence is in the
+        // driver reading itself or introduced by later deductions inside this check.
+        LOG_INF("[VRAM-PROBE] %s: driver_free=%.0f MiB, after_reserve=%.0f MiB (keep_free=%.3f)\n",
+                ggml_backend_dev_name(dev),
+                (double)free_bytes / (1024.0 * 1024.0),
+                (double)free_rem[dev] / (1024.0 * 1024.0),
+                ratio);
     }
 
     for (const auto & [pool_name, alloc] : pools) {
