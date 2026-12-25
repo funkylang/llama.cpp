@@ -5087,21 +5087,41 @@ private:
                 return (s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT) ||
                        (s.state == SLOT_STATE_GENERATING && s.has_next_token);
             };
+            const auto has_pending_prompt = [](const server_slot & s) {
+                return s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT;
+            };
 
-            if (!(sp.sched_current >= 0 && sp.sched_current < (int32_t) slots.size() && has_live_work(slots[sp.sched_current]))) {
+            // A long generation (agent turn: minutes of continuous decode) must not starve
+            // newly arrived prompts. When another slot waits for its prompt to be processed,
+            // release the lock so round-robin can serve it first — prompt processing takes
+            // seconds, then fairness resumes (2026-12-24 Fortuna report: task 31532 accepted
+            // into slot 0, prompt_tok counted, zero decode rounds for 36 s until client cancel).
+            const bool other_slot_waits_prompt = std::any_of(slots.begin(), slots.end(),
+                    [&](const server_slot & s) { return s.id != sp.sched_current && has_pending_prompt(s); });
+
+            if (!(sp.sched_current >= 0 && sp.sched_current < (int32_t) slots.size() && has_live_work(slots[sp.sched_current]))
+                    || other_slot_waits_prompt) {
                 sp.sched_current = -1;
 
                 // Round-robin selection among active slots (concepts/stream-management-scheduling.txt):
-                // start from rr_next and cycle through slots with live work
+                // start from rr_next and cycle through slots with live work. Pending-prompt slots
+                // are preferred over mid-generation ones so a waiting prompt is never skipped.
                 const size_t n_slots = slots.size();
-                for (size_t i = 0; i < n_slots; ++i) {
-                    const size_t idx = (sp.rr_next + i) % n_slots;
-                    if (has_live_work(slots[idx])) {
+                for (size_t pass = 0; pass < 2 && sp.sched_current < 0; ++pass) {
+                    for (size_t i = 0; i < n_slots; ++i) {
+                        const size_t idx = (sp.rr_next + i) % n_slots;
+                        if (!has_live_work(slots[idx])) {
+                            continue;
+                        }
+                        if (pass == 0 && !has_pending_prompt(slots[idx])) {
+                            continue; // first pass: only prompt-waiting slots
+                        }
                         sp.sched_current = slots[idx].id;
                         // Set rr_next to the position after the selected slot for next time
                         sp.rr_next = (idx + 1) % n_slots;
 
-                        SRV_INF("stream: round-robin -> slot %d\n", sp.sched_current);
+                        SRV_INF("stream: round-robin -> slot %d%s\n", sp.sched_current,
+                                pass == 0 ? " (pending prompt)" : "");
                         break;
                     }
                 }

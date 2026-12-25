@@ -1,3 +1,3 @@
 #pragma once
 
-#define FORK_VERSION "2026-12-24 12:44:05 Add [VRAM-PROBE] diagnostic to per-device precheck"
+#define FORK_VERSION "2026-12-25 14:14:10 Yield scheduler lock to pending-prompt slots (starvation fix)"
