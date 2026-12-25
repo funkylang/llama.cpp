@@ -147,7 +147,22 @@ struct stream_mode_state {
 
     // Round-robin position for selecting next active slot
     int32_t rr_next = 0;          // index to start round-robin search from
+
+    // Timeslice bookkeeping: ggml_time_ms() of the last (re)selection of sched_current.
+    // A slot holding the lock longer than SCHED_SLICE_MS yields to the next live-work
+    // slot even mid-generation, so no single stream can monopolize the server under
+    // contention (2026-12-25: with lock-hold-only scheduling one stream ran at ~99.9%
+    // while the others were starved; an earlier priority-preemption attempt chopped
+    // fragile streams to death instead - fixed quanta, never arrival-frequency).
+    int64_t sched_lock_since_ms = 0;
 };
+
+// Scheduler timeslice quantum: max continuous lock hold per slot while other slots have
+// live work. 1 s amortizes the per-switch rebind cost over real work while bounding any
+// stream's wait behind others to ~(n_live - 1) seconds (Fortuna's 36 s starvation becomes
+// <= a few hundred ms with typical slot counts). A single active stream is never sliced
+// (rotation only fires when n_live > 1), so lone work runs at full speed.
+static constexpr int64_t SCHED_SLICE_MS = 1000;
 
 // Stream pool admission sizing: cells required for a prompt = round_up(prompt + headroom, chunk).
 // Used both when a stream's pools are first created and when later prompts outgrow them; the
@@ -224,84 +239,119 @@ static bool stream_pool_ensure_slot_backing(
                     int i_slot,
             uint32_t n_cells,
                 stream_mode_state & sp) {
-    // main context backing
-    if (!sp.slot_memories[i_slot]) {
-        void * handle = llama_context_create_kv_allocator(ctx_tgt, n_cells, "main");
-        if (!handle) {
-            SRV_ERR("stream: failed to create KV allocator for slot %d\n", i_slot);
-            return false;
-        }
+    // Allocation failures inside memory construction THROW (llama_memory_bufs::emplace ->
+    // std::runtime_error "failed to allocate buffer for kv cache"). An uncaught throw here
+    // terminated the decode-loop thread and took down the whole server with all warm state
+    // (2026-12-25 crash: draft-idx OOM on ROCm2 during a cache-restore backing creation,
+    // 176 MiB short while the aggregate precheck had passed on the 3-device sum). Catch,
+    // roll back everything THIS call created (reverse order: memory objects first, then the
+    // allocators that own their device buffers), and report false so the caller fails just
+    // the task. Pre-existing backings of other slots are untouched.
+    bool main_created = false;
+    bool dft_started  = false;
 
-        sp.allocators[i_slot].reset(static_cast<llama_stream_pool_allocator *>(handle));
-
-        // Create a separate idx allocator for Qwen4/hybrid_idx models if needed.
-        // Returns nullptr if this model has no indexer cache (non-Qwen4).
-        void * idx_handle = llama_context_create_kv_allocator_idx(ctx_tgt, n_cells, "main-idx");
-        sp.allocators_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(idx_handle));
-
-        if (sp.allocators_idx[i_slot]) {
-            // Use the two-allocator variant for hybrid_idx models.
-            sp.slot_memories[i_slot] = llama_memory_create_with_allocs(
-                ctx_tgt, sp.allocators[i_slot].get(), sp.allocators_idx[i_slot].get());
-
-            SRV_INF("stream: slot %d main+idx backing created lazily (%u cells, ~%.0f MiB total)\n",
-                    i_slot, sp.allocators[i_slot]->cells_allocated(),
-                    (double)(sp.allocators[i_slot]->total_bytes() + sp.allocators_idx[i_slot]->total_bytes()) / (1024.0 * 1024.0));
-        } else {
-            // Standard single-allocator creation for non-hybrid_idx models.
-            sp.slot_memories[i_slot] = llama_memory_create_with_alloc(
-                ctx_tgt, sp.allocators[i_slot].get());
-
-            SRV_INF("stream: slot %d main backing created lazily (%u cells, ~%.0f MiB)\n",
-                    i_slot, sp.allocators[i_slot]->cells_allocated(),
-                    (double)sp.allocators[i_slot]->total_bytes() / (1024.0 * 1024.0));
-        }
-
+    try {
+        // main context backing
         if (!sp.slot_memories[i_slot]) {
-            SRV_ERR("stream: failed to create KV memory for slot %d\n", i_slot);
-            sp.allocators[i_slot].reset();
-            sp.allocators_idx[i_slot].reset();
-            return false;
+            void * handle = llama_context_create_kv_allocator(ctx_tgt, n_cells, "main");
+            if (!handle) {
+                SRV_ERR("stream: failed to create KV allocator for slot %d\n", i_slot);
+                return false;
+            }
+
+            sp.allocators[i_slot].reset(static_cast<llama_stream_pool_allocator *>(handle));
+
+            // Create a separate idx allocator for Qwen4/hybrid_idx models if needed.
+            // Returns nullptr if this model has no indexer cache (non-Qwen4).
+            void * idx_handle = llama_context_create_kv_allocator_idx(ctx_tgt, n_cells, "main-idx");
+            sp.allocators_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(idx_handle));
+
+            if (sp.allocators_idx[i_slot]) {
+                // Use the two-allocator variant for hybrid_idx models.
+                sp.slot_memories[i_slot] = llama_memory_create_with_allocs(
+                    ctx_tgt, sp.allocators[i_slot].get(), sp.allocators_idx[i_slot].get());
+
+                SRV_INF("stream: slot %d main+idx backing created lazily (%u cells, ~%.0f MiB total)\n",
+                        i_slot, sp.allocators[i_slot]->cells_allocated(),
+                        (double)(sp.allocators[i_slot]->total_bytes() + sp.allocators_idx[i_slot]->total_bytes()) / (1024.0 * 1024.0));
+            } else {
+                // Standard single-allocator creation for non-hybrid_idx models.
+                sp.slot_memories[i_slot] = llama_memory_create_with_alloc(
+                    ctx_tgt, sp.allocators[i_slot].get());
+
+                SRV_INF("stream: slot %d main backing created lazily (%u cells, ~%.0f MiB)\n",
+                        i_slot, sp.allocators[i_slot]->cells_allocated(),
+                        (double)sp.allocators[i_slot]->total_bytes() / (1024.0 * 1024.0));
+            }
+
+            if (!sp.slot_memories[i_slot]) {
+                SRV_ERR("stream: failed to create KV memory for slot %d\n", i_slot);
+                sp.allocators[i_slot].reset();
+                sp.allocators_idx[i_slot].reset();
+                return false;
+            }
+            main_created = true;
         }
-    }
 
-    // draft/MTP context backing (lockstep; skipped when there is no independent draft KV)
-    if (ctx_dft && i_slot < (int32_t)sp.slot_memories_dft.size() && !sp.slot_memories_dft[i_slot]) {
-        void * handle = llama_context_create_kv_allocator(ctx_dft, n_cells, "draft");
-        if (!handle) {
-            SRV_INF("stream: draft has no independent KV cache for slot %d - skipping\n", i_slot);
-            return true;
+        // draft/MTP context backing (lockstep; skipped when there is no independent draft KV)
+        if (ctx_dft && i_slot < (int32_t)sp.slot_memories_dft.size() && !sp.slot_memories_dft[i_slot]) {
+            dft_started = true;
+            void * handle = llama_context_create_kv_allocator(ctx_dft, n_cells, "draft");
+            if (!handle) {
+                SRV_INF("stream: draft has no independent KV cache for slot %d - skipping\n", i_slot);
+                return true;
+            }
+
+            sp.allocators_dft[i_slot].reset(static_cast<llama_stream_pool_allocator *>(handle));
+
+            // A hybrid_idx draft context (Qwen4 MTP) also needs a separate idx allocator, or its
+            // mem_idx falls back to internal allocation and fails lockstep resize with mem_attn.
+            void * dft_idx_handle = llama_context_create_kv_allocator_idx(ctx_dft, n_cells, "draft-idx");
+            sp.allocators_dft_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(dft_idx_handle));
+
+            if (sp.allocators_dft_idx[i_slot]) {
+                sp.slot_memories_dft[i_slot] = llama_memory_create_with_allocs(
+                    ctx_dft, sp.allocators_dft[i_slot].get(), sp.allocators_dft_idx[i_slot].get());
+            } else {
+                sp.slot_memories_dft[i_slot] = llama_memory_create_with_alloc(ctx_dft, sp.allocators_dft[i_slot].get());
+            }
+            if (!sp.slot_memories_dft[i_slot]) {
+                SRV_ERR("stream: failed to create draft KV memory for slot %d\n", i_slot);
+                sp.allocators_dft[i_slot].reset();
+                sp.allocators_dft_idx[i_slot].reset();
+                return false;
+            }
+
+            const double dft_bytes = sp.allocators_dft[i_slot]->total_bytes() +
+                (sp.allocators_dft_idx[i_slot] ? sp.allocators_dft_idx[i_slot]->total_bytes() : 0.0);
+            SRV_INF("stream: slot %d draft backing created lazily (%u cells, ~%.0f MiB%s)\n",
+                    i_slot, sp.allocators_dft[i_slot]->cells_allocated(),
+                    dft_bytes / (1024.0 * 1024.0),
+                    sp.allocators_dft_idx[i_slot] ? " (incl. idx)" : "");
         }
 
-        sp.allocators_dft[i_slot].reset(static_cast<llama_stream_pool_allocator *>(handle));
-
-        // A hybrid_idx draft context (Qwen4 MTP) also needs a separate idx allocator, or its
-        // mem_idx falls back to internal allocation and fails lockstep resize with mem_attn.
-        void * dft_idx_handle = llama_context_create_kv_allocator_idx(ctx_dft, n_cells, "draft-idx");
-        sp.allocators_dft_idx[i_slot].reset(static_cast<llama_stream_pool_allocator *>(dft_idx_handle));
-
-        if (sp.allocators_dft_idx[i_slot]) {
-            sp.slot_memories_dft[i_slot] = llama_memory_create_with_allocs(
-                ctx_dft, sp.allocators_dft[i_slot].get(), sp.allocators_dft_idx[i_slot].get());
-        } else {
-            sp.slot_memories_dft[i_slot] = llama_memory_create_with_alloc(ctx_dft, sp.allocators_dft[i_slot].get());
-        }
-        if (!sp.slot_memories_dft[i_slot]) {
-            SRV_ERR("stream: failed to create draft KV memory for slot %d\n", i_slot);
-            sp.allocators_dft[i_slot].reset();
+        return true;
+    } catch (const std::exception & e) {
+        SRV_ERR("[BACKING-FAIL] stream: slot %d backing creation failed (%s) - rolling back this call's partial state\n",
+                i_slot, e.what());
+        if (dft_started) {
+            if (sp.slot_memories_dft[i_slot]) {
+                llama_memory_free(sp.slot_memories_dft[i_slot]);
+                sp.slot_memories_dft[i_slot] = nullptr;
+            }
             sp.allocators_dft_idx[i_slot].reset();
-            return false;
+            sp.allocators_dft[i_slot].reset();
         }
-
-        const double dft_bytes = sp.allocators_dft[i_slot]->total_bytes() +
-            (sp.allocators_dft_idx[i_slot] ? sp.allocators_dft_idx[i_slot]->total_bytes() : 0.0);
-        SRV_INF("stream: slot %d draft backing created lazily (%u cells, ~%.0f MiB%s)\n",
-                i_slot, sp.allocators_dft[i_slot]->cells_allocated(),
-                dft_bytes / (1024.0 * 1024.0),
-                sp.allocators_dft_idx[i_slot] ? " (incl. idx)" : "");
+        if (main_created) {
+            if (sp.slot_memories[i_slot]) {
+                llama_memory_free(sp.slot_memories[i_slot]);
+                sp.slot_memories[i_slot] = nullptr;
+            }
+            sp.allocators_idx[i_slot].reset();
+            sp.allocators[i_slot].reset();
+        }
+        return false;
     }
-
-    return true;
 }
 
 // Stream mode: bind the contexts to `i_slot`'s per-slot pool so KV/SSM/SWA state ops target it.
@@ -2626,7 +2676,9 @@ private:
     }
 
     // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, int entry_index, bool is_move, int matched_len, llama_batch_ext * batch_view) {
+    // Returns false when the task MUST NOT launch: in stream mode the slot's KV backing
+    // could not be (re)created - launching would decode against a dangling/absent memory.
+    bool update_prompt_cache(server_slot & slot, int entry_index, bool is_move, int matched_len, llama_batch_ext * batch_view) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
@@ -2668,7 +2720,22 @@ private:
                     sp.allocators_dft[slot.id].reset();
                 }
 
-                stream_pool_ensure_slot_backing(ctx_tgt, ctx_dft, slot.id, n_cells, sp);
+                if (!stream_pool_ensure_slot_backing(ctx_tgt, ctx_dft, slot.id, n_cells, sp)) {
+                    // Backing creation failed (VRAM). The old pools are already freed and the
+                    // contexts' active memory points at them - do NOT re-point batches at a
+                    // dangling memory, put the extracted entry back so the conversation stays
+                    // restorable, unbind the stale active slot so the next round re-binds from
+                    // scratch, and abort the launch (caller fails the task). 2026-12-25 crash:
+                    // this path threw uncaught and terminated the whole server.
+                    SRV_ERR("[CACHE-RESTORE-FAIL] stream: slot %d backing creation failed for cache restore (%u cells) - entry put back, task must not launch\n",
+                            slot.id, n_cells);
+                    prompt_cache->append_entry(std::move(extracted));
+                    if (sp.active_slot == slot.id) {
+                        sp.active_slot = -1;
+                    }
+                    prompt_cache->update();
+                    return false;
+                }
 
                 if (sp.slot_memories[slot.id]) {
                     llama_context_set_active_memory(slot.ctx_tgt, sp.slot_memories[slot.id]);
@@ -2699,6 +2766,7 @@ private:
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        return true;
     }
 
     // return true if at least one slot has been cleared
@@ -4292,12 +4360,28 @@ private:
                     // (prompt_save / restore_entry / shared-prefix) reads/writes its own KV +
                     // SSM/SWA, not whatever pool was last active from a previous round.
                     if (sp.enabled && slot) {
-                        stream_ensure_active_slot(ctx_tgt, ctx_dft, spec.get(), batch.view.batch.get(),
-                                slot->id, task.id, stream_pool_required_cells(task.n_tokens(), params_base.kv_chunk_size), sp);
+                        if (!stream_ensure_active_slot(ctx_tgt, ctx_dft, spec.get(), batch.view.batch.get(),
+                                slot->id, task.id, stream_pool_required_cells(task.n_tokens(), params_base.kv_chunk_size), sp)) {
+                            // KV backing could not be created/bound (VRAM). NEVER launch: decode
+                            // would run against absent/dangling memory. Fail just this task - the
+                            // client may retry; other slots' backings are untouched. 2026-12-25:
+                            // before this check existed, a failed creation threw uncaught and
+                            // terminated the whole server.
+                            SRV_ERR("[BACKING-FAIL] stream: cannot create/bind KV backing for slot %d (task %d) - failing task\n",
+                                    slot->id, task.id);
+                            send_error(task, "stream overload: KV backing creation failed", ERROR_TYPE_SERVER_OVERLOADED);
+                            break; // drop the task (not launched yet)
+                        }
                     }
 
-                    if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, plan.entry_index, plan.is_move, plan.matched_len, batch.view.batch.get());
+                    if (plan.update_cache && prompt_cache &&
+                            !update_prompt_cache(*slot, plan.entry_index, plan.is_move, plan.matched_len, batch.view.batch.get())) {
+                        // Cache-restore backing swap failed: update_prompt_cache put the
+                        // extracted entry back and left the slot unbacked. Do NOT launch.
+                        SRV_ERR("[CACHE-RESTORE-FAIL] stream: task %d not launched (slot %d backing failure)\n",
+                                task.id, slot->id);
+                        send_error(task, "stream overload: KV backing creation failed", ERROR_TYPE_SERVER_OVERLOADED);
+                        break; // drop the task (not launched yet)
                     }
 
                     // PREFIX SHARING (2026-11-28 Phase 2): the plan picked a live row's
@@ -5082,46 +5166,53 @@ private:
         // has live work; otherwise take the next eligible slot (lowest id). A slot drops out
         // as soon as its generation stops for any reason (EOS, stop condition, release on
         // connection close) — those paths clear has_next_token / set the state to IDLE.
+        //
+        // Timesliced round-robin (2026-12-25): while MORE THAN ONE slot has live work, the
+        // lock holder yields after SCHED_SLICE_MS even mid-generation, so no stream can
+        // monopolize the server (one ran at ~99.9% and starved the others to death). The
+        // yield is clock-bound, never arrival-bound: an earlier attempt that gave freshly
+        // launched tasks priority chopped fragile streams whenever a busy session happened
+        // to fire a task - fixed quanta treat every slot alike. A paused generation resumes
+        // when the lock returns to it (per-slot KV state survives; the bind path re-points
+        // the contexts). With a single live slot no rotation fires - lone work runs at full
+        // speed, zero churn.
         if (sp.enabled) {
             const auto has_live_work = [](const server_slot & s) {
                 return (s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT) ||
                        (s.state == SLOT_STATE_GENERATING && s.has_next_token);
             };
-            const auto has_pending_prompt = [](const server_slot & s) {
-                return s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT;
-            };
 
-            // A long generation (agent turn: minutes of continuous decode) must not starve
-            // newly arrived prompts. When another slot waits for its prompt to be processed,
-            // release the lock so round-robin can serve it first — prompt processing takes
-            // seconds, then fairness resumes (2026-12-24 Fortuna report: task 31532 accepted
-            // into slot 0, prompt_tok counted, zero decode rounds for 36 s until client cancel).
-            const bool other_slot_waits_prompt = std::any_of(slots.begin(), slots.end(),
-                    [&](const server_slot & s) { return s.id != sp.sched_current && has_pending_prompt(s); });
+            int n_live = 0;
+            for (const auto & s : slots) {
+                if (has_live_work(s)) {
+                    ++n_live;
+                }
+            }
 
-            if (!(sp.sched_current >= 0 && sp.sched_current < (int32_t) slots.size() && has_live_work(slots[sp.sched_current]))
-                    || other_slot_waits_prompt) {
+            const int64_t now_ms = ggml_time_ms();
+            const bool lock_invalid = !(sp.sched_current >= 0 && sp.sched_current < (int32_t) slots.size()
+                                        && has_live_work(slots[sp.sched_current]));
+            const bool slice_expired = (now_ms - sp.sched_lock_since_ms) >= SCHED_SLICE_MS;
+
+            if (lock_invalid || (slice_expired && n_live > 1)) {
+                if (!lock_invalid) {
+                    SRV_INF("stream: timeslice expired on slot %d (%d live slots) - rotating\n",
+                            sp.sched_current, n_live);
+                }
                 sp.sched_current = -1;
 
                 // Round-robin selection among active slots (concepts/stream-management-scheduling.txt):
-                // start from rr_next and cycle through slots with live work. Pending-prompt slots
-                // are preferred over mid-generation ones so a waiting prompt is never skipped.
+                // start from rr_next and cycle through slots with live work.
                 const size_t n_slots = slots.size();
-                for (size_t pass = 0; pass < 2 && sp.sched_current < 0; ++pass) {
-                    for (size_t i = 0; i < n_slots; ++i) {
-                        const size_t idx = (sp.rr_next + i) % n_slots;
-                        if (!has_live_work(slots[idx])) {
-                            continue;
-                        }
-                        if (pass == 0 && !has_pending_prompt(slots[idx])) {
-                            continue; // first pass: only prompt-waiting slots
-                        }
+                for (size_t i = 0; i < n_slots; ++i) {
+                    const size_t idx = (sp.rr_next + i) % n_slots;
+                    if (has_live_work(slots[idx])) {
                         sp.sched_current = slots[idx].id;
                         // Set rr_next to the position after the selected slot for next time
                         sp.rr_next = (idx + 1) % n_slots;
+                        sp.sched_lock_since_ms = now_ms;
 
-                        SRV_INF("stream: round-robin -> slot %d%s\n", sp.sched_current,
-                                pass == 0 ? " (pending prompt)" : "");
+                        SRV_INF("stream: round-robin -> slot %d\n", sp.sched_current);
                         break;
                     }
                 }
