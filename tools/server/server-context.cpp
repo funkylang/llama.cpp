@@ -28,6 +28,7 @@
 #include "../../src/llama-stream-pool.h"  // for stream KV allocator support
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
@@ -422,12 +423,120 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// Free-VRAM source of truth (2026-12-25 root cause)
+// ---------------------------------------------------------------------------
+// The runtime APIs (hipMemGetInfo via ggml_backend_dev_memory) drifted from the
+// kernel driver's accounting on ROCm under sustained memory churn: after ~1 h of
+// grow/shrink/evict cycles the server reported 1 MiB free on a card that had
+// ~11 GB actually free (sysfs and rocm-smi agreed with each other; allocations
+// kept succeeding). Every admission decision trusted the runtime number, so a
+// 503 storm followed while real VRAM was available.
+//
+// Fix: read the driver's own accounting from Linux sysfs
+// (/sys/class/drm/cardN/device/mem_info_vram_{used,total} - exactly what
+// rocm-smi reads), matched to backend devices by PCI bus id
+// (ggml_backend_dev_props.device_id, "domain:bus:device.function"). The runtime
+// number is kept only for comparison logging ([VRAM-PROBE] shows both).
+// Non-Linux or unmapped devices fall back to the runtime API as before.
+struct server_sysfs_vram_entry {
+    size_t used  = 0;
+    size_t total = 0;
+};
+
+static bool server_sysfs_vram_scan(std::map<std::string, server_sysfs_vram_entry> & out) {
+#ifdef __linux__
+    std::error_code ec;
+    const auto root = std::filesystem::directory_iterator("/sys/class/drm", ec);
+    if (ec) {
+        return false;
+    }
+    bool any = false;
+    for (const auto & card : root) {
+        const std::string name = card.path().filename().string();
+        if (name.rfind("card", 0) != 0) {
+            continue; // not a DRM card node
+        }
+        // cardN/device is a symlink to the PCI device dir: .../0000:03:00.0
+        std::error_code ec2;
+        const auto target = std::filesystem::read_symlink(card.path() / "device", ec2);
+        if (ec2) {
+            continue;
+        }
+        std::string pci = target.filename().string();
+        for (char & c : pci) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        const auto p_used  = card.path() / "device" / "mem_info_vram_used";
+        const auto p_total = card.path() / "device" / "mem_info_vram_total";
+        std::ifstream f_used(p_used), f_total(p_total);
+        if (!f_used || !f_total) {
+            continue; // no VRAM accounting on this card (iGPU / non-GPU DRM node)
+        }
+        unsigned long long used = 0, total = 0;
+        if (!(f_used >> used) || !(f_total >> total)) {
+            continue;
+        }
+        out[pci] = server_sysfs_vram_entry{ (size_t) used, (size_t) total };
+        any = true;
+    }
+    return any;
+#else
+    (void) out;
+    return false;
+#endif
+}
+
+// Free VRAM bytes for one backend device. Prefers the kernel driver's sysfs
+// accounting (returns true via *from_sysfs); falls back to the runtime API
+// (ggml_backend_dev_memory). *runtime_free always receives the runtime number
+// so callers can log the divergence. Note: several backend devices sharing one
+// physical GPU (virtual devices) would each see the full card free amount -
+// acceptable for our 1:1 deployments; the runtime path divides by share_count.
+static size_t server_dev_free_bytes(ggml_backend_dev_t dev,
+                                    const std::map<std::string, server_sysfs_vram_entry> & sysfs_vram,
+                                    size_t * runtime_free,
+                                    bool * from_sysfs) {
+    *runtime_free = 0;
+    *from_sysfs   = false;
+
+    // runtime API value (also the fallback)
+    size_t rt_free = 0, rt_total = 0;
+    ggml_backend_dev_memory(dev, &rt_free, &rt_total);
+    *runtime_free = rt_free;
+
+#ifdef __linux__
+    if (!sysfs_vram.empty()) {
+        struct ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.device_id) {
+            std::string pci = props.device_id;
+            for (char & c : pci) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            const auto it = sysfs_vram.find(pci);
+            if (it != sysfs_vram.end() && it->second.total > 0) {
+                *from_sysfs = true;
+                const size_t used  = std::min(it->second.used, it->second.total);
+                return it->second.total - used;
+            }
+        }
+    }
+#else
+    (void) sysfs_vram;
+#endif
+    return rt_free;
+}
+
 // Total usable free VRAM across GPU devices with the keep-free reserve applied.
 // Single source of truth for the [VRAM-PRECHECK] numbers; /status reports the same
 // quantity so schedulers never see a view that diverges from admission's.
 static std::pair<size_t, int> server_vram_available_with_reserve(float keep_free_ratio) {
     // keep_free_ratio < 0 means --keep-free was not set, treat as 0
     const float ratio = std::max(0.0f, keep_free_ratio);
+
+    std::map<std::string, server_sysfs_vram_entry> sysfs_vram;
+    server_sysfs_vram_scan(sysfs_vram);
 
     size_t total_available_with_reserve = 0;
     int n_devices_checked = 0;
@@ -441,8 +550,9 @@ static std::pair<size_t, int> server_vram_available_with_reserve(float keep_free
             continue;
         }
 
-        size_t free_bytes, total_bytes;
-        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        size_t runtime_free = 0;
+        bool from_sysfs = false;
+        const size_t free_bytes = server_dev_free_bytes(dev, sysfs_vram, &runtime_free, &from_sysfs);
 
         // Apply keep-free reserve: available = free * (1 - ratio)
         const float available_factor = 1.0f - ratio;
@@ -451,9 +561,10 @@ static std::pair<size_t, int> server_vram_available_with_reserve(float keep_free
         total_available_with_reserve += available_bytes;
         ++n_devices_checked;
 
-        SRV_TRC("  device %zu (%s): free=%.2f MiB, keep_free=%.3f, available=%.2f MiB\n",
+        SRV_TRC("  device %zu (%s): free=%.2f MiB (%s), keep_free=%.3f, available=%.2f MiB\n",
                 i, ggml_backend_dev_name(dev),
                 (double)free_bytes / (1024.0 * 1024.0),
+                from_sysfs ? "sysfs" : "runtime",
                 ratio,
                 (double)available_bytes / (1024.0 * 1024.0));
     }
@@ -562,23 +673,31 @@ static server_vram_fit server_check_vram_per_device(
     const float ratio = std::max(0.0f, keep_free_ratio);
     bool any_growth = false;
 
-    // remaining usable free VRAM per GPU device (keep-free reserve applied)
+    // remaining usable free VRAM per GPU device (keep-free reserve applied).
+    // Source of truth: kernel driver sysfs accounting (see server_sysfs_vram_scan);
+    // runtime API only as fallback / divergence logging.
+    std::map<std::string, server_sysfs_vram_entry> sysfs_vram;
+    server_sysfs_vram_scan(sysfs_vram);
+
     std::map<ggml_backend_dev_t, size_t> free_rem;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         const auto & dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             continue;
         }
-        size_t free_bytes, total_bytes;
-        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        size_t runtime_free = 0;
+        bool from_sysfs = false;
+        const size_t free_bytes = server_dev_free_bytes(dev, sysfs_vram, &runtime_free, &from_sysfs);
         free_rem[dev] = static_cast<size_t>(static_cast<float>(free_bytes) * (1.0f - ratio));
-        // [VRAM-PROBE] raw driver-free vs reserve-adjusted value per device. Diagnostic:
-        // the 2026-12-23 503 storm reported "only 1 MiB available" on ROCm2 while
-        // rocm-smi showed ~17 GiB free; this line shows whether the divergence is in the
-        // driver reading itself or introduced by later deductions inside this check.
-        LOG_INF("[VRAM-PROBE] %s: driver_free=%.0f MiB, after_reserve=%.0f MiB (keep_free=%.3f)\n",
+        // [VRAM-PROBE] both sources side by side: the 2026-12-25 503 storm was caused by
+        // the runtime number (hipMemGetInfo) drifting to ~1 MiB free on ROCm2 while the
+        // kernel driver (sysfs, = rocm-smi) showed ~11 GB free. sysfs drives the decision;
+        // the runtime value is logged so divergence stays visible during rollout.
+        LOG_INF("[VRAM-PROBE] %s: %s_free=%.0f MiB, runtime_free=%.0f MiB, after_reserve=%.0f MiB (keep_free=%.3f)\n",
                 ggml_backend_dev_name(dev),
+                from_sysfs ? "sysfs" : "runtime",
                 (double)free_bytes / (1024.0 * 1024.0),
+                (double)runtime_free / (1024.0 * 1024.0),
                 (double)free_rem[dev] / (1024.0 * 1024.0),
                 ratio);
     }
