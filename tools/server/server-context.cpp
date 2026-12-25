@@ -488,15 +488,19 @@ static bool server_sysfs_vram_scan(std::map<std::string, server_sysfs_vram_entry
 }
 
 // Free VRAM bytes for one backend device. Prefers the kernel driver's sysfs
-// accounting (returns true via *from_sysfs); falls back to the runtime API
-// (ggml_backend_dev_memory). *runtime_free always receives the runtime number
-// so callers can log the divergence. Note: several backend devices sharing one
-// physical GPU (virtual devices) would each see the full card free amount -
-// acceptable for our 1:1 deployments; the runtime path divides by share_count.
+// accounting (*from_sysfs true); falls back to the runtime API
+// (ggml_backend_dev_memory) otherwise. BOTH values are always reported via
+// *sysfs_free / *runtime_free so every log site can show them side by side
+// (the 2026-12-25 drift was only visible by comparing the two). Note: several
+// backend devices sharing one physical GPU (virtual devices) would each see
+// the full card free amount - acceptable for our 1:1 deployments; the runtime
+// path divides by share_count.
 static size_t server_dev_free_bytes(ggml_backend_dev_t dev,
                                     const std::map<std::string, server_sysfs_vram_entry> & sysfs_vram,
+                                    size_t * sysfs_free,
                                     size_t * runtime_free,
                                     bool * from_sysfs) {
+    *sysfs_free   = 0;
     *runtime_free = 0;
     *from_sysfs   = false;
 
@@ -517,8 +521,9 @@ static size_t server_dev_free_bytes(ggml_backend_dev_t dev,
             const auto it = sysfs_vram.find(pci);
             if (it != sysfs_vram.end() && it->second.total > 0) {
                 *from_sysfs = true;
-                const size_t used  = std::min(it->second.used, it->second.total);
-                return it->second.total - used;
+                const size_t used = std::min(it->second.used, it->second.total);
+                *sysfs_free = it->second.total - used;
+                return *sysfs_free;
             }
         }
     }
@@ -550,9 +555,10 @@ static std::pair<size_t, int> server_vram_available_with_reserve(float keep_free
             continue;
         }
 
+        size_t sysfs_free = 0;
         size_t runtime_free = 0;
         bool from_sysfs = false;
-        const size_t free_bytes = server_dev_free_bytes(dev, sysfs_vram, &runtime_free, &from_sysfs);
+        const size_t free_bytes = server_dev_free_bytes(dev, sysfs_vram, &sysfs_free, &runtime_free, &from_sysfs);
 
         // Apply keep-free reserve: available = free * (1 - ratio)
         const float available_factor = 1.0f - ratio;
@@ -561,12 +567,17 @@ static std::pair<size_t, int> server_vram_available_with_reserve(float keep_free
         total_available_with_reserve += available_bytes;
         ++n_devices_checked;
 
-        SRV_TRC("  device %zu (%s): free=%.2f MiB (%s), keep_free=%.3f, available=%.2f MiB\n",
+        // Both free-VRAM sources per device at INFO (Michael, 2026-12-25): the aggregate
+        // path (fresh slots / cache-restore selection) must show the sysfs-vs-runtime
+        // comparison too, not only the per-device probe - the drift was invisible here.
+        SRV_INF("  device %zu (%s): sysfs_free=%.0f MiB, runtime_free=%.0f MiB -> using %s: %.0f MiB, available=%.0f MiB (keep_free=%.3f)\n",
                 i, ggml_backend_dev_name(dev),
-                (double)free_bytes / (1024.0 * 1024.0),
+                (double)sysfs_free / (1024.0 * 1024.0),
+                (double)runtime_free / (1024.0 * 1024.0),
                 from_sysfs ? "sysfs" : "runtime",
-                ratio,
-                (double)available_bytes / (1024.0 * 1024.0));
+                (double)free_bytes / (1024.0 * 1024.0),
+                (double)available_bytes / (1024.0 * 1024.0),
+                ratio);
     }
 
     return { total_available_with_reserve, n_devices_checked };
@@ -685,19 +696,21 @@ static server_vram_fit server_check_vram_per_device(
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             continue;
         }
+        size_t sysfs_free = 0;
         size_t runtime_free = 0;
         bool from_sysfs = false;
-        const size_t free_bytes = server_dev_free_bytes(dev, sysfs_vram, &runtime_free, &from_sysfs);
+        const size_t free_bytes = server_dev_free_bytes(dev, sysfs_vram, &sysfs_free, &runtime_free, &from_sysfs);
         free_rem[dev] = static_cast<size_t>(static_cast<float>(free_bytes) * (1.0f - ratio));
         // [VRAM-PROBE] both sources side by side: the 2026-12-25 503 storm was caused by
         // the runtime number (hipMemGetInfo) drifting to ~1 MiB free on ROCm2 while the
         // kernel driver (sysfs, = rocm-smi) showed ~11 GB free. sysfs drives the decision;
         // the runtime value is logged so divergence stays visible during rollout.
-        LOG_INF("[VRAM-PROBE] %s: %s_free=%.0f MiB, runtime_free=%.0f MiB, after_reserve=%.0f MiB (keep_free=%.3f)\n",
+        LOG_INF("[VRAM-PROBE] %s: sysfs_free=%.0f MiB, runtime_free=%.0f MiB -> using %s: %.0f MiB, after_reserve=%.0f MiB (keep_free=%.3f)\n",
                 ggml_backend_dev_name(dev),
+                (double)sysfs_free / (1024.0 * 1024.0),
+                (double)runtime_free / (1024.0 * 1024.0),
                 from_sysfs ? "sysfs" : "runtime",
                 (double)free_bytes / (1024.0 * 1024.0),
-                (double)runtime_free / (1024.0 * 1024.0),
                 (double)free_rem[dev] / (1024.0 * 1024.0),
                 ratio);
     }
